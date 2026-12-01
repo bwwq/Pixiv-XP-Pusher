@@ -304,7 +304,7 @@ class ContentFetcher:
     def _build_query(self, tag: str, raw_tag: str) -> str:
         base_q = expand_search_query(tag)
         if raw_tag and raw_tag.lower() != tag.lower() and raw_tag.lower() not in base_q.lower():
-            if "(" in base_q:
+            if base_q.startswith("(") and base_q.endswith(")") and " OR " in base_q:
                 return base_q[:-1] + f" OR {raw_tag})"
             else:
                 return f"({base_q} OR {raw_tag})"

@@ -264,6 +264,16 @@ class FetcherAndMabTests(unittest.IsolatedAsyncioTestCase):
         related_ids = [ill.id for ill in related]
         self.assertEqual(sorted(related_ids), [3001, 3002])
 
+        # _build_query 对含括号消歧的标签（如 texas_(arknights)）必须在外层加括号
+        self.assertEqual(
+            fetcher._build_query("texas_(arknights)", "テキサス(アークナイツ)"),
+            "(texas_(arknights) OR テキサス(アークナイツ))",
+        )
+        self.assertEqual(
+            fetcher._build_query("arknights", "アークナイツ_alt"),
+            "(アークナイツ OR Arknights OR 明日方舟 OR アークナイツ_alt)",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
