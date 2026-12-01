@@ -1,18 +1,30 @@
 """
 内容获取模块
-双策略：XP搜索 + 画师订阅 + 排行榜
+多策略：XP搜索 + 画师订阅 + 排行榜 + 关联推荐 + 互动画师
 """
-import logging
-import random
 import asyncio
+import json
+import logging
+import math
+import random
 from datetime import datetime, timedelta
 from typing import Optional
 
 from pixiv_client import Illust, PixivClient
 import database as db
-from utils import expand_search_query
+from filter import calculate_match_score
+from utils import expand_search_query, resolve_tag_with_cache
 
 logger = logging.getLogger(__name__)
+
+ALL_STRATEGIES = [
+    "xp_search",
+    "subscription",
+    "ranking",
+    "related",
+    "engagement_artists",
+]
+LEGACY_FOUR_STRATEGIES = {"xp_search", "related", "ranking", "subscription"}
 
 
 class ContentFetcher:
@@ -29,7 +41,9 @@ class ContentFetcher:
         mab_limits: Optional[dict] = None,
         sync_client: PixivClient = None,
         dynamic_threshold_config: Optional[dict] = None,  # 动态阈值配置
-        search_limit: int = 50  # 默认搜索数量
+        search_limit: int = 50,  # 默认搜索数量
+        strategies: Optional[list[str]] = None,  # 显式启用的策略列表（None=默认全启）
+        user_id: int = 0,  # 目标用户 ID（用于关联策略从收藏选种）
     ):
         self.client = client  # 主客户端 (搜索、排行榜)
         self.sync_client = sync_client or client  # 同步客户端 (订阅、关注)
@@ -37,7 +51,9 @@ class ContentFetcher:
         self.date_range_days = date_range_days
         self.subscribed_artists = subscribed_artists or []
         self.discovery_rate = discovery_rate
-        self.mab_limits = mab_limits or {"min_quota": 0.2, "max_quota": 0.6}
+        self.mab_limits = mab_limits or {"min_quota": 0.1, "max_quota": 0.6}
+        self.configured_strategies = list(strategies) if strategies is not None else None
+        self.user_id = user_id
         
         # 排行榜配置
         self.ranking_config = ranking_config or {}
@@ -47,24 +63,45 @@ class ContentFetcher:
         
         # 动态阈值配置 (冷门标签保底)
         dt_cfg = dynamic_threshold_config or {}
-        dt_cfg = dynamic_threshold_config or {}
         self.dynamic_threshold_min = dt_cfg.get("min", 100)
         self.dynamic_threshold_rate = dt_cfg.get("rate", 0.05)
         
         # 搜索数量限制
         self.search_limit = search_limit
 
-        # 缓存 Tag 的最高热度，避免重复查询 (Session Valid)
-        self._search_max_bookmarks_cache = {}
+        # 缓存 Tag 的最高热度，避免重复查询 (Session Valid + DB TTL 7天持久化)
+        self._search_max_bookmarks_cache: dict[str, int] = {}
+        self._popularity_locks: dict[str, asyncio.Lock] = {}
+
+    def _get_active_strategies(self) -> list[str]:
+        """根据配置与开关计算实际生效的 MAB 策略列表"""
+        if self.configured_strategies is None:
+            active = list(ALL_STRATEGIES)
+        else:
+            seen = set()
+            active = []
+            for s in self.configured_strategies:
+                if s in ALL_STRATEGIES and s not in seen:
+                    seen.add(s)
+                    active.append(s)
+            if set(active) == LEGACY_FOUR_STRATEGIES:
+                logger.warning(
+                    "检测到 config.yaml 的 strategies 为旧版默认 4 策略（未包含 engagement_artists），"
+                    "如需启用互动画师发现，请在 strategies 中手动添加 engagement_artists。"
+                )
+
+        if not self.ranking_enabled and "ranking" in active:
+            active.remove("ranking")
+
+        if not active:
+            logger.warning("有效策略列表为空，兜底回退为 ['xp_search']")
+            return ["xp_search"]
+
+        return active
     
     def _adaptive_threshold(self, base: int, tag_weight: float, is_combination: bool = False) -> int:
         """
         自适应收藏阈值
-        
-        根据 Tag 权重动态调整阈值：
-        - 高权重 Tag（用户热爱）：保持高阈值，确保质量
-        - 低权重 Tag（尝试发现）：降低阈值，扩大搜索范围
-        - 组合搜索：额外降低阈值（更精准匹配）
         """
         multiplier = max(0.3, tag_weight)
         
@@ -80,99 +117,149 @@ class ContentFetcher:
     ) -> list[Illust]:
         """
         策略A：基于XP的广泛搜索 (并发优化版)
+        - 按配额自适应控制组合任务数与单任务抓取上限，避免无效 API 消耗
+        - 按 PMI 权重无放回轮换采样 + 展开后查询去重，杜绝重复搜索
+        - 多任务结果轮询交织（Round-Robin）+ 提前过滤已推送作品，保证每个组合公平贡献配额
         """
-        if not xp_tags:
-            logger.warning("无XP标签，跳过搜索")
+        if not xp_tags or limit <= 0:
+            logger.warning("无XP标签或配额为0，跳过搜索")
             return []
-        
-        all_illusts = []
         
         # 获取高权重组合 (Smart Search)
         top_pairs = await db.get_top_tag_pairs(limit=50)
-        used_tags = set()
+        used_tags: set[tuple[str, str]] = set()
+        seen_queries: set[tuple[str, str]] = set()
         
+        max_combo_tasks = max(4, min(12, math.ceil(limit / 6)))
+        per_pair_limit = min(self.search_limit, max(15, math.ceil(limit * 2 / max_combo_tasks)))
+        
+        # 按组合权重无放回采样排序，避免每次永远只跑前几个组合
+        ordered_pairs: list[tuple[str, str, float]] = []
+        if top_pairs:
+            remaining_pairs = list(top_pairs)
+            while remaining_pairs and len(ordered_pairs) < len(top_pairs):
+                weights = [max(0.01, float(p[2])) for p in remaining_pairs]
+                total_w = sum(weights)
+                r = random.random() * total_w
+                cumsum = 0.0
+                pick_idx = len(remaining_pairs) - 1
+                for idx, w in enumerate(weights):
+                    cumsum += w
+                    if r <= cumsum:
+                        pick_idx = idx
+                        break
+                ordered_pairs.append(remaining_pairs.pop(pick_idx))
+
         tasks = []
-        
-        # 1. 构建组合搜索任务
-        max_combo_tasks = 20 # 限制并发数
         combo_count = 0
         
-        for t1, t2, _ in top_pairs:
+        for t1, t2, _ in ordered_pairs:
             if combo_count >= max_combo_tasks:
                 break
-            # 简化：如果不通过 limit 控制，而是全量并发，可能会太多
-            # 我们先收集任务，回头再看是否需要分批
             
             pair_key = tuple(sorted([t1, t2]))
             if pair_key in used_tags:
                 continue
             used_tags.add(pair_key)
             
-            q1 = expand_search_query(t1)
-            q2 = expand_search_query(t2)
+            raw_t1 = await db.get_best_search_tag(t1)
+            raw_t2 = await db.get_best_search_tag(t2)
+            final_q1 = self._build_query(t1, raw_t1)
+            final_q2 = self._build_query(t2, raw_t2)
             
-            if q1 == q2 or t1 in q2 or t2 in q1:
+            if (
+                final_q1.lower() == final_q2.lower()
+                or t1.lower() in final_q2.lower()
+                or t2.lower() in final_q1.lower()
+            ):
                 continue
             
-            combo_count += 1
+            query_key = tuple(sorted([final_q1.lower(), final_q2.lower()]))
+            if query_key in seen_queries:
+                continue
+            seen_queries.add(query_key)
             
-            # 使用闭包或独立方法来封装单个搜索逻辑以便并发
-            tasks.append(self._search_pair(t1, t2))
-
-        # 执行组合搜索
-        # 为了避免瞬间过高并发，我们可以切分 tasks
-        # 但 PixivClient 内部有 RateLimiter，所以 gather all 也是安全的，只是会排队。
-        # 不过为了更早拿到结果并判断数量，我们还是分批好？
-        # 全量 gather 也行，代码最简单。
+            combo_count += 1
+            tasks.append(self._search_pair(t1, t2, final_q1=final_q1, final_q2=final_q2, per_limit=per_pair_limit))
         
+        result_groups: list[list[Illust]] = []
         if tasks:
-            logger.info(f"启动 {len(tasks)} 个组合搜索任务...")
+            logger.info(f"启动 {len(tasks)} 个组合搜索任务 (每组上限 {per_pair_limit})...")
             results = await asyncio.gather(*tasks, return_exceptions=True)
             for res in results:
-                if isinstance(res, list):
-                    all_illusts.extend(res)
+                if isinstance(res, list) and res:
+                    result_groups.append(res)
                 elif isinstance(res, Exception):
                     logger.error(f"组合搜索任务异常: {res}")
 
-        # 检查数量是否达标
-        remaining = limit - len(all_illusts)
+        # 轮询交织各组合结果，避免前 1~2 个组合占满全部配额导致其余组合全部丢弃
+        all_illusts: list[Illust] = []
+        if result_groups:
+            max_len = max(len(g) for g in result_groups)
+            for idx in range(max_len):
+                for group in result_groups:
+                    if idx < len(group):
+                        all_illusts.append(group[idx])
+
+        # 先去重并剔除已推送，判断是否需要单 Tag 补充
+        raw_total = len(all_illusts)
+        pushed_ids = await db.get_pushed_ids_batch([ill.id for ill in all_illusts]) if all_illusts else set()
         
-        # 2. 如果不够，补充单 Tag 搜索
+        MAX_PER_ARTIST = 3
+        artist_counts: dict[int, int] = {}
+        seen_ids: set[int] = set()
+        filtered_illusts: list[Illust] = []
+
+        def _collect(items: list[Illust], pushed: set[int]):
+            for illust in items:
+                if illust.id in seen_ids or illust.id in pushed:
+                    continue
+                artist_id = illust.user_id
+                if artist_counts.get(artist_id, 0) < MAX_PER_ARTIST:
+                    seen_ids.add(illust.id)
+                    filtered_illusts.append(illust)
+                    artist_counts[artist_id] = artist_counts.get(artist_id, 0) + 1
+
+        _collect(all_illusts, pushed_ids)
+
+        # 检查新鲜候选数量是否达标，不足则补充单 Tag 搜索
+        remaining = limit - len(filtered_illusts)
         if remaining > 0:
             fallback_tasks = []
-            # 尝试多次采样补充
-            for _ in range(3):
-                tags_to_search = self._weighted_sample(xp_tags, k=1)
-                if not tags_to_search: continue
-                
-                tag = tags_to_search[0]
-                if tag in [t for pair in used_tags for t in pair]:
+            used_flat = {t for pair in used_tags for t in pair}
+            sample_k = min(3, len(xp_tags))
+            candidates = self._weighted_sample(xp_tags, k=min(len(xp_tags), sample_k + len(used_flat)))
+            for tag in candidates:
+                if len(fallback_tasks) >= 3:
+                    break
+                if tag in used_flat:
                     continue
-                
+                used_flat.add(tag)
                 fallback_tasks.append(self._search_single(tag, max(10, remaining // 2)))
                 
             if fallback_tasks:
                 logger.info(f"启动 {len(fallback_tasks)} 个单Tag补充任务...")
                 res_list = await asyncio.gather(*fallback_tasks, return_exceptions=True)
+                extra_illusts: list[Illust] = []
                 for res in res_list:
                     if isinstance(res, list):
-                        all_illusts.extend(res)
-
-        # 去重
-        MAX_PER_ARTIST = 3
-        artist_counts = {}
-        filtered_illusts = []
+                        extra_illusts.extend(res)
+                if extra_illusts:
+                    raw_total += len(extra_illusts)
+                    extra_pushed = await db.get_pushed_ids_batch([ill.id for ill in extra_illusts])
+                    _collect(extra_illusts, extra_pushed)
         
-        for illust in all_illusts:
-            artist_id = illust.user_id
-            if artist_counts.get(artist_id, 0) < MAX_PER_ARTIST:
-                filtered_illusts.append(illust)
-                artist_counts[artist_id] = artist_counts.get(artist_id, 0) + 1
-        
-        logger.info(f"XP搜索获取 {len(filtered_illusts)} 个作品 (原始 {len(all_illusts)})")
+        logger.info(f"XP搜索获取 {len(filtered_illusts)} 个未推作品 (原始 {raw_total})")
         return filtered_illusts[:limit]
 
-    async def _search_pair(self, t1: str, t2: str) -> list[Illust]:
+    async def _search_pair(
+        self,
+        t1: str,
+        t2: str,
+        final_q1: Optional[str] = None,
+        final_q2: Optional[str] = None,
+        per_limit: Optional[int] = None,
+    ) -> list[Illust]:
         """单个组合搜索任务"""
         base_threshold = self.bookmark_threshold["search"]
         
@@ -184,18 +271,18 @@ class ContentFetcher:
         
         threshold = int(min(t1_thresh, t2_thresh) * 0.3)  # 组合搜索降低阈值(0.3)，增加命中率
         
-        # 获取搜索词
-        raw_t1 = await db.get_best_search_tag(t1)
-        raw_t2 = await db.get_best_search_tag(t2)
-        
-        final_q1 = self._build_query(t1, raw_t1)
-        final_q2 = self._build_query(t2, raw_t2)
+        if final_q1 is None:
+            raw_t1 = await db.get_best_search_tag(t1)
+            final_q1 = self._build_query(t1, raw_t1)
+        if final_q2 is None:
+            raw_t2 = await db.get_best_search_tag(t2)
+            final_q2 = self._build_query(t2, raw_t2)
         
         return await self.client.search_illusts(
             tags=[final_q1, final_q2],
             bookmark_threshold=threshold,
             date_range_days=self.date_range_days,
-            limit=self.search_limit
+            limit=per_limit if per_limit is not None else self.search_limit
         )
 
     async def _search_single(self, tag: str, limit: int) -> list[Illust]:
@@ -216,39 +303,25 @@ class ContentFetcher:
 
     def _build_query(self, tag: str, raw_tag: str) -> str:
         base_q = expand_search_query(tag)
-        if raw_tag != tag and raw_tag not in base_q:
+        if raw_tag and raw_tag.lower() != tag.lower() and raw_tag.lower() not in base_q.lower():
             if "(" in base_q:
                 return base_q[:-1] + f" OR {raw_tag})"
             else:
                 return f"({base_q} OR {raw_tag})"
         return base_q
 
-    
-    async def check_subscriptions(self) -> list[Illust]:
+    async def check_subscriptions(self, limit: Optional[int] = None) -> list[Illust]:
         """
-        策略B：检查订阅画师更新 + 关注者新作
+        策略B：检查订阅画师更新 + 关注者新作（优先保留手动配置的 subscribed_artists）
         使用 sync_client 进行低风险操作
         """
-        all_illusts = []
-        seen_ids = set()
+        all_illusts: list[Illust] = []
+        seen_ids: set[int] = set()
         
-        # 1. 获取关注者时间轴 (高效) - 使用 sync_client
-        try:
-            feed_illusts = await self.sync_client.fetch_follow_latest(limit=100)
-            for illust in feed_illusts:
-                if illust.id not in seen_ids:
-                    all_illusts.append(illust)
-                    seen_ids.add(illust.id)
-        except Exception as e:
-            logger.error(f"获取关注时间轴失败: {e}")
-            
-        # 2. 检查配置中的特定订阅 (补充) - 使用 sync_client
-        # 如果订阅列表只有几个，检查一下也无妨；如果是空的则跳过
+        # 1. 优先检查手动配置的特定订阅画师，避免被配额截断切掉
         if self.subscribed_artists:
             since = datetime.now().astimezone() - timedelta(days=self.date_range_days)
             for artist_id in self.subscribed_artists:
-                # 如果刚才的 feed 里已经有了很多该画师的图，或许可以跳过？
-                # 简单起见，还是查一下，但限制数量
                 try:
                     illusts = await self.sync_client.get_user_illusts(
                         user_id=artist_id,
@@ -261,16 +334,32 @@ class ContentFetcher:
                             seen_ids.add(illust.id)
                 except Exception as e:
                     logger.error(f"获取画师 {artist_id} 作品失败: {e}")
+
+        # 2. 获取关注者时间轴补充
+        try:
+            feed_limit = max(30, limit) if (limit and limit > 0) else 100
+            feed_illusts = await self.sync_client.fetch_follow_latest(limit=feed_limit)
+            for illust in feed_illusts:
+                if illust.id not in seen_ids:
+                    all_illusts.append(illust)
+                    seen_ids.add(illust.id)
+        except Exception as e:
+            logger.error(f"获取关注时间轴失败: {e}")
         
-        logger.info(f"订阅/关注更新获取 {len(all_illusts)} 个作品")
+        if all_illusts:
+            pushed_ids = await db.get_pushed_ids_batch([ill.id for ill in all_illusts])
+            if pushed_ids:
+                all_illusts = [ill for ill in all_illusts if ill.id not in pushed_ids]
+
+        if limit is not None and limit > 0:
+            all_illusts = all_illusts[:limit]
+
+        logger.info(f"订阅/关注更新获取 {len(all_illusts)} 个未推作品")
         return all_illusts
     
     async def fetch_ranking(self) -> list[Illust]:
         """
         策略C：排行榜抓取
-        
-        Returns:
-            排行榜作品列表
         """
         if not self.ranking_enabled:
             logger.debug("排行榜功能未启用")
@@ -282,7 +371,7 @@ class ContentFetcher:
             try:
                 illusts = await self.client.get_ranking(
                     mode=mode,
-                    limit=self.ranking_limit // len(self.ranking_modes)
+                    limit=max(1, self.ranking_limit // max(1, len(self.ranking_modes)))
                 )
                 all_illusts.extend(illusts)
                 logger.info(f"排行榜 [{mode}] 获取 {len(illusts)} 个作品")
@@ -297,139 +386,140 @@ class ContentFetcher:
         weighted_tags: list[tuple[str, float]],
         k: int
     ) -> list[str]:
-        """根据权重随机采样Tag"""
+        """根据权重无放回随机采样 Tag（每次采样后在剩余候选中重新归一化权重，防漏抽）"""
+        if k <= 0 or not weighted_tags:
+            return []
         if len(weighted_tags) <= k:
             return [t[0] for t in weighted_tags]
         
         tags = [t[0] for t in weighted_tags]
-        weights = [t[1] for t in weighted_tags]
+        weights = [max(0.0, float(t[1])) for t in weighted_tags]
         
-        # 使用权重作为选择概率
-        total = sum(weights)
-        probs = [w / total for w in weights]
-        
-        selected = []
+        selected: list[str] = []
         available = list(range(len(tags)))
         
         for _ in range(k):
             if not available:
                 break
-            
-            r = random.random()
-            cumsum = 0
-            for i in available:
-                cumsum += probs[i]
-                if r <= cumsum:
-                    selected.append(tags[i])
-                    available.remove(i)
-                    break
+            rem_total = sum(weights[i] for i in available)
+            if rem_total <= 0:
+                chosen = random.choice(available)
+            else:
+                r = random.random() * rem_total
+                cumsum = 0.0
+                chosen = available[-1]
+                for i in available:
+                    cumsum += weights[i]
+                    if r <= cumsum:
+                        chosen = i
+                        break
+            selected.append(tags[chosen])
+            available.remove(chosen)
         
         return selected
     
     async def _get_dynamic_threshold(self, tag: str, base: int) -> int:
         """
-        基于热度的动态阈值 (Dynamic Threshold) - Cached
+        基于热度的动态阈值 (Dynamic Threshold)
+        - 内存缓存 + SQLite 7天持久化缓存 + 按 Tag 粒度锁消除并发惊群
+        - 严格禁用 date_desc 降级，避免把刚发布的低收藏新图写入 7 天热度缓存
         """
-        # 1. Check Cache
         if tag in self._search_max_bookmarks_cache:
             max_bookmarks = self._search_max_bookmarks_cache[tag]
-            # logger.debug(f"动态阈值 Cache Hit: {tag} -> {max_bookmarks}")
         else:
-            try:
-                # 搜索该 Tag 按收藏数降序，获取第一张作为参考
-                top_illusts = await self.client.search_illusts(
-                    tags=[tag], 
-                    limit=1,
-                    # search_illusts 内部默认是 popular_desc，所以取第1个就是 Max Bookmarks 左右
-                )
-                if top_illusts:
-                    max_bookmarks = top_illusts[0].bookmark_count
+            lock = self._popularity_locks.setdefault(tag, asyncio.Lock())
+            async with lock:
+                if tag in self._search_max_bookmarks_cache:
+                    max_bookmarks = self._search_max_bookmarks_cache[tag]
                 else:
-                    max_bookmarks = 1000  # Fallback
-            except Exception as e:
-                logger.debug(f"获取 Tag '{tag}' 热度失败: {e}")
-                max_bookmarks = 1000  # Fallback
-            
-            # Save Cache
-            self._search_max_bookmarks_cache[tag] = max_bookmarks
+                    cached_db = await db.get_tag_popularity(tag, ttl_days=7)
+                    if cached_db is not None:
+                        max_bookmarks = cached_db
+                        self._search_max_bookmarks_cache[tag] = max_bookmarks
+                    else:
+                        try:
+                            top_illusts = await self.client.search_illusts(
+                                tags=[tag],
+                                limit=1,
+                                allow_date_fallback=False,
+                                max_pages=1,
+                            )
+                            if top_illusts:
+                                max_bookmarks = top_illusts[0].bookmark_count
+                                await db.save_tag_popularity(tag, max_bookmarks)
+                                self._search_max_bookmarks_cache[tag] = max_bookmarks
+                            else:
+                                max_bookmarks = 1000  # Fallback (不写持久化缓存)
+                                self._search_max_bookmarks_cache[tag] = max_bookmarks
+                        except Exception as e:
+                            logger.debug(f"获取 Tag '{tag}' 热度失败: {e}")
+                            max_bookmarks = 1000  # Fallback (不写持久化缓存)
+                            self._search_max_bookmarks_cache[tag] = max_bookmarks
 
-        # 相对阈值：使用配置的比例和保底值
         relative_threshold = max(self.dynamic_threshold_min, int(max_bookmarks * self.dynamic_threshold_rate))
-        
-        final_threshold = min(base, relative_threshold)
-        # logger.debug(f"动态阈值 '{tag}': Max={max_bookmarks} -> Threshold={final_threshold} (Base={base})")
-        
-        return final_threshold
+        return min(base, relative_threshold)
 
     async def select_strategies(self, total_limit: int) -> dict[str, int]:
         """
         MAB 策略调度 (Thompson Sampling)
-        
-        基于历史反馈动态分配配额：
-        - XP搜索 (xp_search)
-        - 订阅 (subscription)
-        - 排行榜 (ranking)
-        - 关联发现 (related)
-        - 互动画师发现 (engagement_artists) - 新增
+        仅对实际生效的策略列表分配配额，支持边界保护与余数循环分配。
         """
-        strategies = ['xp_search', 'subscription', 'ranking', 'related', 'engagement_artists']
-        scores = {}
-        
+        strategies = self._get_active_strategies()
+        if total_limit <= 0:
+            return {s: 0 for s in strategies}
+
+        scores: dict[str, float] = {}
         for strategy in strategies:
             s, total = await db.get_strategy_stats(strategy)
-            f = total - s
-            # Beta分布采样 (alpha=s+1, beta=f+1)
-            # 给予一定的先验信心 (alpha+=2, beta+=2) 避免初期剧烈波动
+            f = max(0, total - s)  # 防止历史脏数据导致 Beta 参数 <= 0
             scores[strategy] = random.betavariate(s + 2, f + 2)
             
-        total_score = sum(scores.values())
-        ratios = {k: v/total_score for k, v in scores.items()}
+        total_score = sum(scores.values()) or 1.0
+        ratios = {k: v / total_score for k, v in scores.items()}
         
-        # 应用配额限制 (Quota Limits)
-        min_q = self.mab_limits.get("min_quota", 0.1)
-        max_q = self.mab_limits.get("max_quota", 0.8)
-        
-        final_quotas = {}
-        remaining = total_limit
-        
-        # 1. 先分配最小保底
-        for s in ratios:
-            min_count = int(total_limit * min_q)
-            final_quotas[s] = min_count
-            remaining -= min_count
-            
-        # 2. 剩下的按比例分配，但不超过 max
+        n = len(strategies)
+        raw_min_q = float(self.mab_limits.get("min_quota", 0.1))
+        raw_max_q = float(self.mab_limits.get("max_quota", 0.6))
+
+        # 动态防御：保底总和最多占 50%，至少留 50% 给 Thompson Sampling；上限至少 1/n 防单策略丢配额
+        effective_min_q = min(max(0.0, raw_min_q), 0.5 / n)
+        effective_max_q = max(min(1.0, raw_max_q), 1.0 / n)
+
+        max_allowed = max(1, int(math.ceil(total_limit * effective_max_q)))
+        max_allowed = min(total_limit, max_allowed)
+        min_count = min(max_allowed, int(total_limit * effective_min_q))
+        if min_count * n > total_limit:
+            min_count = total_limit // n
+
+        final_quotas = {s: min_count for s in strategies}
+        remaining = total_limit - min_count * n
+
+        # 按采样分数从高到低分配目标份额
+        ranked_strategies = sorted(strategies, key=lambda k: scores[k], reverse=True)
         if remaining > 0:
-            for s, r in ratios.items():
-                if remaining <= 0: break
-                
-                # 当前已分配
+            for s in ranked_strategies:
+                if remaining <= 0:
+                    break
                 current = final_quotas[s]
-                # 最大允许
-                max_allowed = int(total_limit * max_q)
-                
-                # 目标分配 (按比例应得的总数)
-                target = int(total_limit * r)
-                
-                # 还可以加多少
+                target = int(total_limit * ratios[s])
                 can_add = max(0, max_allowed - current)
                 needed = max(0, target - current)
-                
                 actual_add = min(needed, can_add, remaining)
                 final_quotas[s] += actual_add
                 remaining -= actual_add
-                
-        # 3. 如果还有剩余 (由于 max 限制导致未分完)，均分给未达上限的
-        if remaining > 0:
-             # 为了简单，随机分给没满的，或者直接分给第一名
-             # 这里简单平铺
-             for s in strategies:
-                 if remaining <= 0: break
-                 max_allowed = int(total_limit * max_q)
-                 if final_quotas[s] < max_allowed:
-                     add = 1
-                     final_quotas[s] += add
-                     remaining -= add
+
+        # 余数循环分配（防漏分，带 progressed 防死循环）
+        while remaining > 0:
+            progressed = False
+            for s in ranked_strategies:
+                if remaining <= 0:
+                    break
+                if final_quotas[s] < max_allowed:
+                    final_quotas[s] += 1
+                    remaining -= 1
+                    progressed = True
+            if not progressed:
+                break
         
         logger.info(f"MAB 分配: {final_quotas} (Scores: { {k: f'{v:.2f}' for k, v in scores.items()} })")
         return final_quotas
@@ -437,71 +527,119 @@ class ContentFetcher:
     async def discover_related(self, xp_tags: list[tuple[str, float]], limit: int = 50) -> list[Illust]:
         """
         策略D：基于关联作品 (Related Works) 的发现
-        
-        1. 从高权重 XP Tag 中随机选一个 "Seed Tag"
-        2. 从数据库中找出包含该 Tag 的高分收藏作为 "Seed Illust"
-        3. 调用 API 获取 Related Works
-        4. 结合 XP Tag 和 Artist Profile 进行二次筛选
+        1. 加权无放回选 1~2 个 Seed Tag（配额 >= 10 时选 2 个以提升多样性）
+        2. 优先从 xp_bookmarks 中选包含该 Seed Tag 的收藏作为种子，未命中回退 liked_ids / 最近收藏
+        3. 调用 API 获取 Related Works，按 illust.id 去重并提前过滤已推送
+        4. 使用统一 calculate_match_score (+ ai_tag_cache) 与批量画师分排序
         """
-        if not xp_tags:
+        if not xp_tags or limit <= 0:
             return []
             
-        # 1. 选取 Seed (加权随机)
-        # 取 Top 20 Tags
         top_tags = xp_tags[:20]
         if not top_tags:
             return []
             
-        tags, weights = zip(*top_tags)
-        seed_tag = random.choices(tags, weights=weights, k=1)[0]
+        seed_count = 2 if (limit >= 10 and len(top_tags) >= 2) else 1
+        seed_tags = self._weighted_sample(top_tags, k=seed_count)
+        if not seed_tags:
+            return []
+
+        ai_cache = await db.get_ai_cache_map()
+        negative_profile = await db.get_negative_profile()
         
-        # 2. 找 Seed Illust
-        # 这里需要一个 DB 方法：get_top_illusts_by_tag(tag, limit=10)
-        # 暂时用 get_xp_bookmarks 替代，然后在内存筛选
-        # 优化：为了性能，我们可以随机选一个 Recently Liked Illust
+        # 2. 找 Seed Illusts（优先匹配含 seed_tag 的收藏，去重避免重复种子）
+        seed_pairs: list[tuple[int, str]] = []
+        used_seed_ids: set[int] = set()
         try:
-            liked_ids = await db.get_liked_illusts()
-            if not liked_ids:
+            bookmarks = await db.get_xp_bookmarks(self.user_id) if self.user_id > 0 else []
+            liked_ids = list(await db.get_liked_illusts()) if not bookmarks or len(seed_tags) > 0 else []
+            # 预先解析最近收藏的标签，避免多次遍历重复解析
+            parsed_bookmarks: list[tuple[int, set[str]]] = []
+            for row in bookmarks:
+                try:
+                    b_tags = json.loads(row.get("tags") or "[]")
+                except Exception:
+                    continue
+                resolved_set = {
+                    r for r in (resolve_tag_with_cache(bt, ai_cache) for bt in b_tags) if r
+                }
+                parsed_bookmarks.append((row["illust_id"], resolved_set))
+
+            for seed_tag in seed_tags:
+                chosen_id = None
+                if parsed_bookmarks:
+                    matching_ids = [
+                        iid for iid, rset in parsed_bookmarks
+                        if seed_tag in rset and iid not in used_seed_ids
+                    ]
+                    if matching_ids:
+                        chosen_id = random.choice(matching_ids[:30])
+
+                if chosen_id is None and liked_ids:
+                    avail_liked = [iid for iid in liked_ids if iid not in used_seed_ids]
+                    if avail_liked:
+                        chosen_id = random.choice(avail_liked)
+
+                if chosen_id is None and parsed_bookmarks:
+                    avail_bm = [iid for iid, _ in parsed_bookmarks[:30] if iid not in used_seed_ids]
+                    if avail_bm:
+                        chosen_id = random.choice(avail_bm)
+
+                if chosen_id is not None:
+                    used_seed_ids.add(chosen_id)
+                    seed_pairs.append((chosen_id, seed_tag))
+
+            if not seed_pairs:
                 return []
-            
-            seed_illust_id = random.choice(list(liked_ids))
-            logger.info(f"关联策略: 选中种子作品 {seed_illust_id} (Tag: {seed_tag})")
+
+            seed_desc = ", ".join(f"{sid}({stag})" for sid, stag in seed_pairs)
+            logger.info(f"关联策略: 选中种子作品 [{seed_desc}]")
         except Exception as e:
             logger.warning(f"关联策略选种失败: {e}")
             return []
             
-        # 3. Fetch Related
-        try:
-            raw_related = await self.client.get_related_illusts(seed_illust_id, limit=limit * 2) # 多抓点备选
-        except Exception as e:
-            logger.error(f"获取关联作品失败: {e}")
+        # 3. Fetch Related（多选题并发获取 + 按 ID 去重）
+        per_seed_limit = max(limit, math.ceil(limit * 2 / len(seed_pairs)))
+        async def _fetch_one(sid: int):
+            try:
+                return await self.client.get_related_illusts(sid, limit=per_seed_limit)
+            except Exception as e:
+                logger.error(f"获取种子 {sid} 关联作品失败: {e}")
+                return []
+
+        raw_groups = await asyncio.gather(*[_fetch_one(sid) for sid, _ in seed_pairs])
+        dedup_related: list[Illust] = []
+        seen_ids: set[int] = set()
+        for group in raw_groups:
+            for ill in (group or []):
+                if ill.id not in seen_ids:
+                    seen_ids.add(ill.id)
+                    dedup_related.append(ill)
+
+        if not dedup_related:
+            return []
+
+        pushed_ids = await db.get_pushed_ids_batch([ill.id for ill in dedup_related])
+        fresh_related = [ill for ill in dedup_related if ill.id not in pushed_ids]
+        if not fresh_related:
             return []
             
-        # 4. Filter & Score
-        scored_candidates = []
+        # 4. Filter & Score（统一匹配分 + 批量画师分）
         xp_dict = dict(xp_tags)
+        artist_scores = await db.get_artist_scores_batch([ill.user_id for ill in fresh_related])
+        scored_candidates = []
         
-        for illust in raw_related:
-            # 基础分
-            score = 0.0
-            
-            # Tag 分
-            for tag in illust.tags:
-                norm = tag.lower().replace(" ", "_") # 简单归一化
-                if norm in xp_dict:
-                    score += xp_dict[norm]
-            
-            # 画师分 (Artist Boost)
-            artist_score = await db.get_artist_score(illust.user_id)
-            score += artist_score
-            
+        for illust in fresh_related:
+            _, raw_match = calculate_match_score(
+                illust, xp_dict, negative_profile, ai_cache=ai_cache, return_raw=True
+            )
+            a_score = artist_scores.get(illust.user_id, 0.0)
+            score = raw_match + 0.1 * math.tanh(a_score / 3.0)
             scored_candidates.append((illust, score))
             
-        # 按分数排序
         scored_candidates.sort(key=lambda x: x[1], reverse=True)
         
-        # 返回 Top N
-        details = [f"{ill.id}({sc:.1f})" for ill, sc in scored_candidates[:5]]
+        details = [f"{ill.id}({sc:.2f})" for ill, sc in scored_candidates[:5]]
         logger.info(f"关联推荐结果: {details}...")
         
         return [x[0] for x in scored_candidates[:limit]]
@@ -513,15 +651,10 @@ class ContentFetcher:
     ) -> list[Illust]:
         """
         策略E：基于互动画师的发现 (Engagement-Based Discovery)
-        
-        借鉴 X 算法的 Thunder (关注者内容流) + Two-Tower (用户偏好匹配)
-        
-        1. 从用户点赞历史中，统计互动最多的画师
-        2. 获取这些画师的最新作品
-        3. 结合 XP Profile 进行匹配度评分
         """
+        if limit <= 0:
+            return []
         try:
-            # 1. 获取互动最多的画师
             top_artists = await db.get_top_engaged_artists(limit=10)
             if not top_artists:
                 logger.debug("无互动画师数据，跳过策略E")
@@ -529,49 +662,55 @@ class ContentFetcher:
             
             logger.info(f"策略E: 发现 {len(top_artists)} 个互动画师")
             
-            # 2. 并发获取画师最新作品
-            from datetime import datetime, timedelta
-            since = datetime.now().astimezone() - timedelta(days=self.date_range_days * 2)  # 扩大时间范围
+            since = datetime.now().astimezone() - timedelta(days=self.date_range_days * 2)
             
             async def fetch_artist_works(artist_id: int, artist_name: str):
                 try:
-                    illusts = await self.sync_client.get_user_illusts(
+                    return await self.sync_client.get_user_illusts(
                         user_id=artist_id,
                         since=since,
-                        limit=5  # 每个画师取 5 个
+                        limit=5
                     )
-                    return illusts
                 except Exception as e:
                     logger.debug(f"获取画师 {artist_name}({artist_id}) 作品失败: {e}")
                     return []
             
             tasks = [fetch_artist_works(aid, aname) for aid, aname, _ in top_artists]
             results = await asyncio.gather(*tasks)
+
+            dedup_illusts: list[Illust] = []
+            seen_ids: set[int] = set()
+            for group in results:
+                for ill in group:
+                    if ill.id not in seen_ids:
+                        seen_ids.add(ill.id)
+                        dedup_illusts.append(ill)
+            if not dedup_illusts:
+                return []
+
+            pushed_ids = await db.get_pushed_ids_batch([ill.id for ill in dedup_illusts])
+            flat_illusts = [ill for ill in dedup_illusts if ill.id not in pushed_ids]
+            if not flat_illusts:
+                return []
             
-            # 3. 扁平化并评分
-            all_illusts = []
             xp_dict = dict(xp_tags)
+            ai_cache = await db.get_ai_cache_map()
+            negative_profile = await db.get_negative_profile()
+            artist_scores = await db.get_artist_scores_batch([ill.user_id for ill in flat_illusts])
+
+            scored_illusts = []
+            for illust in flat_illusts:
+                _, raw_match = calculate_match_score(
+                    illust, xp_dict, negative_profile, ai_cache=ai_cache, return_raw=True
+                )
+                a_score = artist_scores.get(illust.user_id, 0.0)
+                score = raw_match + 0.1 * math.tanh(a_score / 3.0)
+                scored_illusts.append((illust, score))
             
-            for illusts in results:
-                for illust in illusts:
-                    # 计算匹配分
-                    score = 0.0
-                    for tag in illust.tags:
-                        norm = tag.lower().replace(" ", "_")
-                        if norm in xp_dict:
-                            score += xp_dict[norm]
-                    
-                    # 画师好感度加成
-                    artist_score = await db.get_artist_score(illust.user_id)
-                    score += artist_score * 0.5  # 衰减因子避免过度依赖
-                    
-                    all_illusts.append((illust, score))
+            scored_illusts.sort(key=lambda x: x[1], reverse=True)
             
-            # 4. 排序并返回
-            all_illusts.sort(key=lambda x: x[1], reverse=True)
-            
-            result = [x[0] for x in all_illusts[:limit]]
-            logger.info(f"策略E: 获取 {len(result)} 个作品 (来自 {len(top_artists)} 个互动画师)")
+            result = [x[0] for x in scored_illusts[:limit]]
+            logger.info(f"策略E: 获取 {len(result)} 个未推作品 (来自 {len(top_artists)} 个互动画师)")
             
             return result
             
@@ -582,47 +721,39 @@ class ContentFetcher:
     async def fetch_content(self, xp_tags: list[tuple[str, float]], total_limit: int = 200) -> list[Illust]:
         """
         统一内容获取入口 (MAB 调度)
-        
-        策略:
-        - xp_search: XP 画像搜索
-        - subscription: 订阅/关注更新
-        - ranking: 排行榜
-        - related: 关联作品发现
-        - engagement_artists: 互动画师发现 (策略E, 新增)
         """
         quotas = await self.select_strategies(total_limit)
         
         tasks = []
-        task_names = []  # 记录任务顺序，用于解析结果
+        task_names = []
         
         # 1. XP 搜索
-        if quotas.get('xp_search', 0) > 0:
-            tasks.append(self.discover(xp_tags, limit=quotas['xp_search']))
-            task_names.append('xp_search')
+        if quotas.get("xp_search", 0) > 0:
+            tasks.append(self.discover(xp_tags, limit=quotas["xp_search"]))
+            task_names.append("xp_search")
             
         # 2. 订阅
-        tasks.append(self.check_subscriptions())
-        task_names.append('subscription')
+        if quotas.get("subscription", 0) > 0:
+            tasks.append(self.check_subscriptions(limit=quotas["subscription"]))
+            task_names.append("subscription")
         
         # 3. 排行榜
-        if quotas.get('ranking', 0) > 0 and self.ranking_enabled:
-            tasks.append(self.fetch_ranking_with_limit(quotas['ranking']))
-            task_names.append('ranking')
+        if quotas.get("ranking", 0) > 0 and self.ranking_enabled:
+            tasks.append(self.fetch_ranking_with_limit(quotas["ranking"]))
+            task_names.append("ranking")
             
         # 4. 关联推荐
-        if quotas.get('related', 0) > 0:
-            tasks.append(self.discover_related(xp_tags, limit=quotas['related']))
-            task_names.append('related')
+        if quotas.get("related", 0) > 0:
+            tasks.append(self.discover_related(xp_tags, limit=quotas["related"]))
+            task_names.append("related")
         
-        # 5. 互动画师发现 (策略E, 新增)
-        if quotas.get('engagement_artists', 0) > 0:
-            tasks.append(self.discover_from_engaged_artists(xp_tags, limit=quotas['engagement_artists']))
-            task_names.append('engagement_artists')
+        # 5. 互动画师发现
+        if quotas.get("engagement_artists", 0) > 0:
+            tasks.append(self.discover_from_engaged_artists(xp_tags, limit=quotas["engagement_artists"]))
+            task_names.append("engagement_artists")
             
-        # 执行获取
         results = await asyncio.gather(*tasks, return_exceptions=True)
         
-        # 解析结果并标记来源
         all_illusts = []
         result_counts = {}
         
@@ -639,12 +770,10 @@ class ContentFetcher:
             all_illusts.extend(illusts)
             result_counts[name] = len(illusts)
         
-        # 日志汇总
         counts_str = ", ".join(f"{k}={v}" for k, v in result_counts.items())
         logger.info(f"策略获取汇总: {counts_str}")
         
         return all_illusts
-
 
     async def fetch_ranking_with_limit(self, limit: int) -> list[Illust]:
         """支持自定义 Limit 的排行榜抓取"""
@@ -654,11 +783,10 @@ class ContentFetcher:
         all_illusts = []
         for mode in self.ranking_modes:
             try:
-                # 平均分配 limit
-                mode_limit = max(1, limit // len(self.ranking_modes))
+                mode_limit = max(1, limit // max(1, len(self.ranking_modes)))
                 illusts = await self.client.get_ranking(mode=mode, limit=mode_limit)
                 all_illusts.extend(illusts)
             except Exception as e:
                 logger.error(f"获取 {mode} 排行榜失败: {e}")
-        return all_illusts
+        return all_illusts[:limit]
 

@@ -112,6 +112,24 @@ class Embedder:
             logger.error(f"不支持的 Embedding Provider: {self.provider}")
             self.enabled = False
     
+    async def _openai_embed_request(self, input_payload):
+        """调用 OpenAI 兼容 Embeddings 接口，若模型/中转不支持 dimensions 参数则自动降级重试"""
+        kwargs = {
+            "model": self.model,
+            "input": input_payload,
+        }
+        if self.dimensions and getattr(self, "_send_dimensions", True):
+            kwargs["dimensions"] = self.dimensions
+        try:
+            return await self._client.embeddings.create(**kwargs)
+        except Exception as e:
+            if "dimensions" in kwargs and ("400" in str(e) or "dimensions" in str(e).lower()):
+                logger.warning(f"Embedding 模型 {self.model} 不支持 dimensions 参数，自动降级重试")
+                self._send_dimensions = False
+                kwargs.pop("dimensions", None)
+                return await self._client.embeddings.create(**kwargs)
+            raise
+
     async def embed_text(self, text: str) -> Optional[list[float]]:
         """
         计算单个文本的 Embedding
@@ -127,16 +145,12 @@ class Embedder:
         
         try:
             if self.provider == "openai":
-                response = await self._client.embeddings.create(
-                    model=self.model,
-                    input=text,
-                    dimensions=self.dimensions
-                )
+                response = await self._openai_embed_request(text)
                 return response.data[0].embedding
                 
             elif self.provider == "local":
                 # sentence-transformers 是同步的，用 run_in_executor 包装
-                loop = asyncio.get_event_loop()
+                loop = asyncio.get_running_loop()
                 embedding = await loop.run_in_executor(
                     None, 
                     lambda: self._local_model.encode(text, normalize_embeddings=True).tolist()
@@ -149,36 +163,58 @@ class Embedder:
     
     async def embed_tags(self, tags: list[str], weights: Optional[list[float]] = None) -> Optional[list[float]]:
         """
-        将标签列表转换为 Embedding
-        
-        Args:
-            tags: 标签列表
-            weights: 可选的权重列表 (用于 XP Profile)
-            
-        Returns:
-            向量列表
+        将标签列表转换为 Embedding。
+        - 提供 weights 时（用户 XP 画像）：对 Top-15 标签分别编码后按权重加权平均并 L2 归一化，
+          避免单字符串逗号拼接导致的语义坍缩，同时保持 1D 向量 100% 兼容表结构。
+        - 未提供 weights 时（作品标签）：直接拼接编码。
         """
         if not tags:
             return None
         
-        # 构建文本表示
-        if weights:
-            # 带权重的标签：重复高权重标签以增加其影响
-            # 简化处理：取 Top 10 并拼接
-            tagged = sorted(zip(tags, weights), key=lambda x: x[1], reverse=True)[:10]
-            text = ", ".join(t[0] for t in tagged)
-        else:
-            # 普通标签：直接拼接 (取前 10 个)
-            text = ", ".join(tags[:10])
-        
+        if weights and len(weights) == len(tags):
+            paired = [(t, float(w)) for t, w in zip(tags, weights) if t and float(w) > 0]
+            if not paired:
+                return None
+            paired.sort(key=lambda x: x[1], reverse=True)
+            top_paired = paired[:15]
+            top_tag_texts = [t for t, _ in top_paired]
+            top_weights = [w for _, w in top_paired]
+
+            vectors = await self.embed_batch(top_tag_texts)
+            weighted_sum = None
+            total_w = 0.0
+            for vec, w in zip(vectors, top_weights):
+                if not vec:
+                    continue
+                arr = np.asarray(vec, dtype=np.float64)
+                if weighted_sum is None:
+                    weighted_sum = arr * w
+                elif weighted_sum.shape == arr.shape:
+                    weighted_sum += arr * w
+                else:
+                    continue
+                total_w += w
+
+            if weighted_sum is None or total_w <= 0:
+                return None
+
+            avg_vec = weighted_sum / total_w
+            norm = np.linalg.norm(avg_vec)
+            if norm > 0:
+                avg_vec = avg_vec / norm
+            return avg_vec.tolist()
+
+        # 普通标签：直接拼接 (取前 10 个)
+        text = ", ".join(tags[:10])
         return await self.embed_text(text)
     
-    async def embed_batch(self, texts: list[str]) -> list[Optional[list[float]]]:
+    async def embed_batch(self, texts: list[str], chunk_size: int = 64) -> list[Optional[list[float]]]:
         """
-        批量计算 Embedding
+        批量计算 Embedding（自动分片，默认每批最多 64 条）
         
         Args:
             texts: 文本列表
+            chunk_size: 单次请求最大条数
             
         Returns:
             Embedding 列表 (失败的位置为 None)
@@ -186,28 +222,33 @@ class Embedder:
         if not self.enabled or not texts:
             return [None] * len(texts)
         
-        try:
-            if self.provider == "openai":
-                response = await self._client.embeddings.create(
-                    model=self.model,
-                    input=texts,
-                    dimensions=self.dimensions
-                )
-                # 按 index 排序确保顺序正确
-                sorted_data = sorted(response.data, key=lambda x: x.index)
-                return [item.embedding for item in sorted_data]
-                
-            elif self.provider == "local":
-                loop = asyncio.get_event_loop()
-                embeddings = await loop.run_in_executor(
-                    None,
-                    lambda: self._local_model.encode(texts, normalize_embeddings=True).tolist()
-                )
-                return embeddings
-                
-        except Exception as e:
-            logger.error(f"批量 Embedding 失败: {e}")
-            return [None] * len(texts)
+        results: list[Optional[list[float]]] = []
+        step = max(1, chunk_size)
+
+        for start in range(0, len(texts), step):
+            chunk = texts[start:start + step]
+            try:
+                if self.provider == "openai":
+                    response = await self._openai_embed_request(chunk)
+                    sorted_data = sorted(response.data, key=lambda x: x.index)
+                    chunk_embs: list[Optional[list[float]]] = [item.embedding for item in sorted_data]
+                    if len(chunk_embs) < len(chunk):
+                        chunk_embs.extend([None] * (len(chunk) - len(chunk_embs)))
+                    results.extend(chunk_embs[:len(chunk)])
+                    
+                elif self.provider == "local":
+                    loop = asyncio.get_running_loop()
+                    embeddings = await loop.run_in_executor(
+                        None,
+                        lambda c=chunk: self._local_model.encode(c, normalize_embeddings=True).tolist()
+                    )
+                    results.extend(embeddings)
+                    
+            except Exception as e:
+                logger.error(f"批量 Embedding 分片 ({start}:{start + len(chunk)}) 失败: {e}")
+                results.extend([None] * len(chunk))
+
+        return results
     
     @staticmethod
     def cosine_similarity(vec1: list[float], vec2: list[float]) -> float:
@@ -223,8 +264,12 @@ class Embedder:
         if not vec1 or not vec2:
             return 0.0
         
-        a = np.array(vec1)
-        b = np.array(vec2)
+        a = np.asarray(vec1, dtype=np.float64)
+        b = np.asarray(vec2, dtype=np.float64)
+
+        if a.shape != b.shape:
+            logger.warning(f"Embedding 维度不匹配: {a.shape} vs {b.shape}，返回 0.0")
+            return 0.0
         
         # 余弦相似度
         dot_product = np.dot(a, b)
@@ -238,13 +283,7 @@ class Embedder:
     
     def normalize_similarity(self, similarity: float) -> float:
         """
-        将余弦相似度归一化到 0-1 范围
-        
-        Args:
-            similarity: 余弦相似度 (-1 到 1)
-            
-        Returns:
-            归一化分数 (0 到 1)
+        将余弦相似度通过绝对锚点线性拉伸归一化到 0-1 范围。
+        主流文本 Embedding 同域余弦大多分布在 0.2 ~ 0.8，拉伸后既拉大区分度又不会扭曲整批低相关候选。
         """
-        # 余弦相似度范围是 -1 到 1，我们映射到 0 到 1
-        return (similarity + 1) / 2
+        return max(0.0, min(1.0, (similarity - 0.2) / 0.6))

@@ -12,7 +12,6 @@ import random
 import time
 from functools import wraps
 from logging.handlers import RotatingFileHandler
-from logging.handlers import RotatingFileHandler
 from pathlib import Path
 import io
 import zipfile
@@ -20,6 +19,8 @@ import tempfile
 import os
 
 import aiohttp
+
+logger = logging.getLogger(__name__)
 
 TAG_TRANSLATIONS = {
     # Visual Traits
@@ -40,8 +41,16 @@ TAG_TRANSLATIONS = {
     "ponytail": "ポニーテール",
     
     # Body & Cloth
+    "loli": "ロリ OR loli",
+    "breasts": "おっぱい OR 巨乳 OR breasts",
     "large_breasts": "巨乳",
     "flat_chest": "貧乳",
+    "barefoot": "裸足 OR barefoot",
+    "pantsu": "ぱんつ OR パンツ OR pantsu",
+    "panties": "ぱんつ OR パンツ OR panties",
+    "armpits": "腋 OR armpits",
+    "cleavage": "魅惑の谷間 OR cleavage",
+    "yuri": "百合 OR yuri",
     "maid": "メイド",
     "swimsuit": "水着",
     "school_uniform": "セーラー服 OR 制服 OR ブレザー",
@@ -80,7 +89,10 @@ def expand_search_query(tag: str) -> str:
     将标准化的英文标签扩展为适合 Pixiv 搜索的查询字符串 (包含日文别名)
     并且自动加上括号以防逻辑错误: (A OR B) AND C
     """
-    expanded = TAG_TRANSLATIONS.get(tag, tag)
+    expanded = TAG_TRANSLATIONS.get(tag)
+    if expanded is None:
+        norm = normalize_tag(tag)
+        expanded = TAG_TRANSLATIONS.get(norm, tag)
     if " OR " in expanded:
         return f"({expanded})"
     return expanded
@@ -246,7 +258,14 @@ TAG_ALIASES = {
     "nekomimi": "cat_ears",
     "ロリ": "loli",
     "巨乳": "large_breasts",
+    "貧乳": "flat_chest",
     "おっぱい": "breasts",
+    "裸足": "barefoot",
+    "ぱんつ": "pantsu",
+    "パンツ": "pantsu",
+    "腋": "armpits",
+    "魅惑の谷間": "cleavage",
+    "百合": "yuri",
     "黒髪": "black_hair",
     "金髪": "blonde_hair",
     "ツインテール": "twintails",
@@ -258,6 +277,14 @@ TAG_ALIASES = {
     "ストッキング": "stockings",
     "ニーソ": "thighhighs",
     "眼鏡": "glasses",
+    "ブルアカ": "blue_archive",
+    "ブルーアーカイブ": "blue_archive",
+    "碧蓝档案": "blue_archive",
+    "bluearchive": "blue_archive",
+    "アークナイツ": "arknights",
+    "明日方舟": "arknights",
+    "原神": "genshin_impact",
+    "genshinimpact": "genshin_impact",
 }
 
 _pattern_users = re.compile(r"^(.*?)\d+users入り$", re.IGNORECASE)
@@ -290,6 +317,60 @@ def normalize_tag(tag: str) -> str:
     tag = tag.replace(" ", "_")
     
     return tag
+
+
+def resolve_tag_with_cache(
+    tag: str,
+    ai_cache: dict[str, str | None] | None = None
+) -> str | None:
+    """
+    结合 normalize_tag 和 ai_tag_cache 解析标签。
+
+    Returns:
+        标准化后的标签；若被 AI 标记为无意义则返回 None；空标签返回 None。
+    """
+    if not tag:
+        return None
+
+    raw = tag.strip()
+    if not raw:
+        return None
+
+    normalized = normalize_tag(raw)
+    if not normalized:
+        return None
+
+    if ai_cache:
+        # 优先按归一化标签查表，其次按原始标签 / 去 users入り 后的前缀查表
+        if normalized in ai_cache:
+            mapped = ai_cache[normalized]
+            return normalize_tag(mapped) if mapped else None
+        if raw in ai_cache:
+            mapped = ai_cache[raw]
+            return normalize_tag(mapped) if mapped else None
+        raw_lower = raw.lower()
+        if raw_lower in ai_cache:
+            mapped = ai_cache[raw_lower]
+            return normalize_tag(mapped) if mapped else None
+
+    return normalized
+
+
+def normalize_feedback_action(action: str | int | None) -> str | None:
+    """
+    统一规范化反馈动作：
+    - 'like', '1', 1 -> 'like'
+    - 'dislike', '2', 2 -> 'dislike'
+    - 其他 -> None
+    """
+    if action is None:
+        return None
+    val = str(action).strip().lower()
+    if val in ("like", "1"):
+        return "like"
+    if val in ("dislike", "2"):
+        return "dislike"
+    return None
 
 
 def convert_ugoira_to_mp4(zip_data: bytes, frames: list[dict]) -> bytes:

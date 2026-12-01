@@ -1,95 +1,116 @@
 """
 内容过滤模块
-去重、黑名单、质量过滤、匹配度评分
+去重、黑名单、质量过滤、匹配度评分与排序管道
 """
+import hashlib
 import logging
+import math
+import random
+from datetime import datetime, timedelta
 from typing import Optional
 
 from pixiv_client import Illust
 import database as db
+from utils import normalize_tag, resolve_tag_with_cache
 
 logger = logging.getLogger(__name__)
 
 
+def _scale_positive_only(score: float, multiplier: float) -> float:
+    """
+    仅对正向得分应用乘性缩放，负向压制保持原值：
+    避免负分乘以 <1 的衰减系数后反而数值变大（反向提权），同时保留负向排序区分度。
+    """
+    return max(0.0, score) * multiplier + min(0.0, score)
+
+
 def calculate_match_score(
-    illust: Illust, 
+    illust: Illust,
     xp_profile: dict[str, float],
-    negative_profile: dict[str, float] = None  # 负向画像
-) -> float:
+    negative_profile: Optional[dict[str, float]] = None,
+    ai_cache: Optional[dict[str, str | None]] = None,
+    return_raw: bool = False,
+):
     """
-    计算作品与 XP 画像的匹配度（改进版）
-    
+    计算作品与 XP 画像的匹配度（单调递增饱和版）
+
     算法:
-    1. 累加匹配 tag 的权重
-    2. 按最高权重归一化
-    3. 奖励高权重匹配（Top 20% 的 tag 匹配额外 +20%）
-    4. 使用对数平滑匹配数量影响
-    5. 负向画像惩罚（匹配到不喜欢的 Tag 时扣分）
-    
+    1. 结合 normalize_tag 与 ai_tag_cache 将原始标签映射到标准 Tag，跳过 AI 过滤的无意义词，并按标准 Tag 去重；
+    2. 正向参考尺度 W_ref 取 xp_profile 正向权重 Top 10 的均值，避免全体分位数过小导致过饱和或除零；
+    3. 正向分采用单调饱和曲线: pos_score = 1 - exp(-0.7 * sum(w_t / W_ref))，彻底消除“多命中反而稀释降分”；
+    4. 负向惩罚使用独立参考尺度 W_neg = 1.0: neg_penalty = 0.6 * (1 - exp(-0.7 * sum(neg_w)))；
+    5. raw_match = pos_score - neg_penalty（保留未截断负向压制供排序区分），
+       display_match = clamp(raw_match, 0.0, 1.0)（供展示与阈值过滤）。
+
     Returns:
-        0.0 ~ 1.0 归一化分数
+        return_raw=False: display_match (0.0 ~ 1.0)
+        return_raw=True:  (display_match, raw_match)
     """
-    import math
-    
-    if not illust.tags or not xp_profile:
-        return 0.0
-    
-    # 获取 XP 中的最大权重和 Top 20% 阈值
-    sorted_weights = sorted(xp_profile.values(), reverse=True)
-    max_weight = sorted_weights[0] if sorted_weights else 1.0
-    top_threshold = sorted_weights[len(sorted_weights) // 5] if len(sorted_weights) >= 5 else max_weight * 0.8
-    
-    total_score = 0.0
-    matched_count = 0
-    high_weight_matches = 0
-    negative_penalty = 0.0  # 负向惩罚累计
-    
+    if not illust.tags:
+        return (0.0, 0.0) if return_raw else 0.0
+
+    # 构建正向参考尺度 W_ref（Top 10 正权重均值）
+    pos_weights = sorted((float(w) for w in (xp_profile or {}).values() if float(w) > 0), reverse=True)
+    if pos_weights:
+        top_k = pos_weights[:10]
+        w_ref = max(sum(top_k) / len(top_k), 1e-6)
+    else:
+        w_ref = 1.0
+
+    pos_strength = 0.0
+    neg_strength = 0.0
+    seen_pos: set[str] = set()
+    seen_neg: set[str] = set()
+
     for tag in illust.tags:
-        # 使用统一的归一化逻辑
-        from utils import normalize_tag
-        normalized_tag = normalize_tag(tag)
-        
-        # 正向匹配
-        weight = None
-        if normalized_tag in xp_profile:
-            weight = xp_profile[normalized_tag]
-        # Fallback: 尝试原始Tag的小写 (有些特例可能未被归一化覆盖)
-        elif tag.lower() in xp_profile:
-            weight = xp_profile[tag.lower()]
-        
-        if weight is not None:
-            total_score += weight
-            matched_count += 1
-            if weight >= top_threshold:
-                high_weight_matches += 1
-        
-        # 负向匹配（匹配到不喜欢的 Tag）
+        if not tag:
+            continue
+        resolved = resolve_tag_with_cache(tag, ai_cache)
+        normalized = normalize_tag(tag)
+        raw_lower = tag.strip().lower()
+
+        # 若 AI 明确判为无意义（resolved is None），跳过正向匹配
+        if resolved is not None and xp_profile:
+            matched_key = None
+            weight = 0.0
+            if resolved in xp_profile:
+                matched_key = resolved
+                weight = float(xp_profile[resolved])
+            elif normalized in xp_profile:
+                matched_key = normalized
+                weight = float(xp_profile[normalized])
+            elif raw_lower in xp_profile:
+                matched_key = raw_lower
+                weight = float(xp_profile[raw_lower])
+
+            if matched_key and weight > 0 and matched_key not in seen_pos:
+                seen_pos.add(matched_key)
+                pos_strength += weight / w_ref
+
+        # 负向匹配（独立参考尺度 W_neg = 1.0）
         if negative_profile:
-            neg_weight = negative_profile.get(normalized_tag, 0)
-            if neg_weight > 0:
-                # 惩罚系数 0.5，避免过度惩罚
-                negative_penalty += neg_weight * 0.5
-    
-    if matched_count == 0:
-        # 即使没有正向匹配，如果有负向匹配也要惩罚
-        if negative_penalty > 0:
-            return max(-negative_penalty / (max_weight + 1), -0.5)  # 最多负 -0.5
-        return 0.0
-    
-    # 基础分：权重总和 / (匹配数 × 最大权重)
-    base_score = total_score / (matched_count * max_weight) if max_weight > 0 else 0.0
-    
-    # 匹配数量奖励：log(1 + n) / log(6) → 匹配5个以上趋于饱和
-    quantity_bonus = min(math.log(1 + matched_count) / math.log(6), 0.3)
-    
-    # 高权重匹配奖励：每匹配一个 Top 20% 的 tag +5%，最多 +20%
-    quality_bonus = min(high_weight_matches * 0.05, 0.2)
-    
-    # 负向惩罚（归一化后扣除）
-    penalty_normalized = negative_penalty / (max_weight + 1) if max_weight > 0 else 0
-    
-    final_score = base_score + quantity_bonus + quality_bonus - penalty_normalized
-    return max(min(final_score, 1.0), 0.0)  # 限制在 0~1
+            neg_key = None
+            neg_w = 0.0
+            for candidate_key in (resolved, normalized, raw_lower):
+                if candidate_key and candidate_key in negative_profile:
+                    val = float(negative_profile[candidate_key])
+                    if val > 0:
+                        neg_key = candidate_key
+                        neg_w = val
+                        break
+            if neg_key and neg_key not in seen_neg:
+                seen_neg.add(neg_key)
+                neg_strength += neg_w
+
+    pos_score = 1.0 - math.exp(-0.45 * pos_strength) if pos_strength > 0 else 0.0
+    neg_penalty = 0.6 * (1.0 - math.exp(-0.7 * neg_strength)) if neg_strength > 0 else 0.0
+
+    raw_match = pos_score - neg_penalty
+    display_match = max(0.0, min(1.0, raw_match))
+
+    if return_raw:
+        return display_match, raw_match
+    return display_match
 
 
 class ContentFilter:
@@ -98,6 +119,7 @@ class ContentFilter:
     def __init__(
         self,
         blacklist_tags: Optional[list[str]] = None,
+        blocked_artists: Optional[set[int] | list[int]] = None,
         daily_limit: int = 20,
         exclude_ai: bool = True,
         min_match_score: float = 0.0,
@@ -107,16 +129,25 @@ class ContentFilter:
         artist_boost: float = 0.3,  # 关注画师的匹配度加成
         min_create_days: int = 0,  # 过滤 N 天前的老图 (0=不过滤)
         r18_mode: bool = False,  # 涩涩模式：只推送 R-18
-        # === 新增：借鉴 X 算法的增强选项 ===
+        # === 借鉴 X 算法的增强选项 ===
         author_diversity: Optional[dict] = None,  # 画师多样性衰减配置
         source_boost: Optional[dict] = None,  # 来源加成配置
-        embedder = None,  # 可选的 Embedder 实例 (用于语义匹配)
-        ai_scorer = None,  # 可选的 AIScorer 实例 (用于 LLM 精排)
+        embedder=None,  # 可选的 Embedder 实例 (用于语义匹配)
+        ai_scorer=None,  # 可选的 AIScorer 实例 (用于 LLM 精排)
         # 多样性增强
         shuffle_factor: float = 0.0,  # 随机打散因子 (0-0.5)
         exploration_ratio: float = 0.0  # 探索比例 (0-0.5)
     ):
-        self.blacklist_tags = set(t.lower() for t in (blacklist_tags or []))
+        self.blacklist_tags: set[str] = set()
+        for t in (blacklist_tags or []):
+            if not t:
+                continue
+            self.blacklist_tags.add(t.strip().lower())
+            norm = normalize_tag(t)
+            if norm:
+                self.blacklist_tags.add(norm)
+
+        self.blocked_artists: set[int] = {int(aid) for aid in (blocked_artists or []) if aid}
         self.daily_limit = daily_limit
         self.exclude_ai = exclude_ai
         self.min_match_score = min_match_score
@@ -139,7 +170,8 @@ class ContentFilter:
             "xp_search": 1.0,
             "subscription": 1.1,
             "ranking": 0.9,
-            "related": 1.15
+            "related": 1.15,
+            "engagement_artists": 1.2,
         }
         
         # AI Embedding 语义匹配 (可选)
@@ -162,19 +194,17 @@ class ContentFilter:
         user_id: int = 0  # 用于 Embedding 缓存
     ) -> list[Illust]:
         """
-        过滤管道
-        
-        1. 去重（已推送）
+        过滤与排序管道:
+        1. 去重（已推送 + 同批次）
         2. 时间过滤（老图片）
-        3. 硬性过滤（R-18G、AI）
-        4. 黑名单Tag
-        5. 匹配度过滤 + 画师权重加成 + 语义匹配(可选)
-        6. 综合排序
-        7. 多样性控制
-        8. 每日上限
+        3. 硬性过滤（屏蔽画师、R-18G、AI、R-18模式、黑名单Tag）
+        4. 内容匹配度（Tag + ai_tag_cache + 负向画像 + 可选语义匹配）与 min_match_score 过滤
+        5. 关注画师加成 + 画师好感度平滑项 + 来源加成（仅缩放正分）
+        6. 对数收藏热度 + 安全收藏率融合（持久化到 rank_score_map）
+        6.1 AI 精排（Top-K 保序区间重映射 + 零跨度保护）
+        7. AuthorDiversity 衰减（仅缩放正分） -> shuffle_factor 随机打散 -> 单画师数量上限
+        8. 探索比例与每日上限（illust.match_score 仅赋纯内容匹配度 display_match）
         """
-        from datetime import datetime, timedelta
-        
         if not illusts:
             return []
         
@@ -183,204 +213,224 @@ class ContentFilter:
         if self.min_create_days > 0:
             time_threshold = datetime.now(illusts[0].create_date.tzinfo if illusts else None) - timedelta(days=self.min_create_days)
         
-        # 批量预加载已推送 ID (性能优化: O(n) -> O(1) 数据库查询)
+        # 批量预加载 DB 状态：已推送 ID、最新黑名单标签/画师、AI 标签缓存、负向画像
         all_ids = [illust.id for illust in illusts]
         pushed_ids = await db.get_pushed_ids_batch(all_ids)
-        
+        ai_cache = await db.get_ai_cache_map()
+        negative_profile = await db.get_negative_profile()
+
+        effective_blacklist = set(self.blacklist_tags)
+        try:
+            for bt in await db.get_blocked_tags():
+                if not bt:
+                    continue
+                effective_blacklist.add(bt.strip().lower())
+                norm_bt = normalize_tag(bt)
+                if norm_bt:
+                    effective_blacklist.add(norm_bt)
+        except Exception as e:
+            logger.warning(f"加载数据库屏蔽标签失败: {e}")
+
+        effective_blocked_artists = set(self.blocked_artists)
+        try:
+            for aid, _ in await db.get_blocked_artists():
+                effective_blocked_artists.add(int(aid))
+        except Exception as e:
+            logger.warning(f"加载数据库屏蔽画师失败: {e}")
+
         result = []
         filtered_by_time = 0
+        seen_ids: set[int] = set()
         
         for illust in illusts:
-            # 1. 去重 (使用预加载的集合)
-            if illust.id in pushed_ids:
+            # 1. 去重（已推送 & 批内重复）
+            if illust.id in pushed_ids or illust.id in seen_ids:
                 continue
             
             # 2. 时间过滤
             if time_threshold and illust.create_date < time_threshold:
                 filtered_by_time += 1
                 continue
-            
-            # 3. R-18G 排除
-            if self._has_blacklisted_tag(illust):
+
+            # 3. 画师屏蔽
+            if illust.user_id in effective_blocked_artists:
                 continue
             
-            # 4. AI 生成排除
+            # 4. 黑名单Tag / R-18G 排除（兼容原始、归一化与 AI 映射）
+            if self._has_blacklisted_tag(illust, blacklist=effective_blacklist, ai_cache=ai_cache):
+                continue
+            
+            # 5. AI 生成排除
             if self.exclude_ai and illust.ai_type == 2:
                 continue
             
-            # 4.1 涩涩模式 (R-18 Mode Control)
-            # 支持 bool (旧配置) 和 str (新配置: safe, mixed, r18_only)
+            # 6. 涩涩模式 (R-18 Mode Control)
             mode_str = str(self.r18_mode).lower()
-            
             if mode_str in ("true", "r18_only", "pure"):
-                # 纯 18+ 模式：只允许 R-18
                 if not illust.is_r18:
                     continue
             elif mode_str in ("safe", "18-", "clean"):
-                # 净网模式：禁止 R-18
                 if illust.is_r18:
                     continue
-            else:
-                # 默认/mixed/neutral：不因 R-18 属性过滤，全凭匹配度
-                pass
             
+            seen_ids.add(illust.id)
             result.append(illust)
         
         if filtered_by_time > 0:
             logger.debug(f"过滤 {filtered_by_time} 个超过 {self.min_create_days} 天的老图")
-        
-        # 去重（同批次内）
-        seen_ids = set()
-        unique_result = []
-        for illust in result:
-            if illust.id not in seen_ids:
-                seen_ids.add(illust.id)
-                unique_result.append(illust)
-        
-        # 5. 计算匹配度并过滤 + 画师权重加成 + 负向画像惩罚 + 语义匹配(可选)
-        negative_profile = await db.get_negative_profile()  # 加载负向画像
-        
+
+        unique_result = result
+        if not unique_result:
+            logger.info("过滤后剩余 0 个作品")
+            return []
+
+        # 批量加载画师好感度分（消除 N+1）
+        artist_scores = await db.get_artist_scores_batch([ill.user_id for ill in unique_result])
+
         # 准备语义匹配 (如果启用)
         user_embedding = None
-        illust_embeddings_cache = {}
+        illust_embeddings_cache: dict[int, list[float]] = {}
         
         if self.embedder and self.embedder.enabled and xp_profile and user_id > 0:
             try:
-                import hashlib
-                # 计算 XP Profile 哈希，判断是否需要更新用户 Embedding
-                profile_str = str(sorted(list(xp_profile.items())[:20]))  # 只取 Top 20
-                profile_hash = hashlib.md5(profile_str.encode()).hexdigest()[:16]
-                
-                # 获取或更新用户 Embedding
-                cached = await db.get_user_embedding(user_id)
-                if cached and cached[1] == profile_hash:
-                    user_embedding = cached[0]
-                    logger.debug("使用缓存的用户 Embedding")
-                else:
-                    # 重新计算
-                    top_tags = [t for t, _ in sorted(xp_profile.items(), key=lambda x: x[1], reverse=True)[:15]]
-                    user_embedding = await self.embedder.embed_tags(top_tags)
+                sorted_pos = sorted(
+                    ((t, float(w)) for t, w in xp_profile.items() if float(w) > 0),
+                    key=lambda x: x[1],
+                    reverse=True
+                )[:15]
+                if sorted_pos:
+                    # 稳定缓存键：包含 schema 版本、model、dimensions 与保留 1 位小数的 Top-15 权重
+                    hash_payload = f"v2|{self.embedder.model}|{self.embedder.dimensions}|" + "|".join(
+                        f"{t}:{round(w, 1)}" for t, w in sorted_pos
+                    )
+                    profile_hash = hashlib.md5(hash_payload.encode()).hexdigest()[:16]
+                    
+                    cached = await db.get_user_embedding(user_id, model=self.embedder.model)
+                    if cached and cached[1] == profile_hash and cached[0]:
+                        user_embedding = cached[0]
+                        logger.debug("使用缓存的用户 Embedding")
+                    else:
+                        top_tags = [t for t, _ in sorted_pos]
+                        top_weights = [w for _, w in sorted_pos]
+                        user_embedding = await self.embedder.embed_tags(top_tags, weights=top_weights)
+                        if user_embedding:
+                            await db.save_user_embedding(user_id, user_embedding, self.embedder.model, profile_hash)
+                            logger.info("已更新用户画像 Embedding")
+                    
                     if user_embedding:
-                        await db.save_user_embedding(user_id, user_embedding, self.embedder.model, profile_hash)
-                        logger.info("已更新用户画像 Embedding")
-                
-                # 批量获取作品 Embedding 缓存
-                illust_ids = [ill.id for ill in unique_result]
-                illust_embeddings_cache = await db.get_illust_embeddings_batch(illust_ids)
-                logger.debug(f"Embedding 缓存命中: {len(illust_embeddings_cache)}/{len(illust_ids)}")
-                
+                        illust_ids = [ill.id for ill in unique_result]
+                        raw_emb_cache = await db.get_illust_embeddings_batch(illust_ids, model=self.embedder.model)
+                        expected_dim = len(user_embedding)
+                        illust_embeddings_cache = {
+                            iid: vec for iid, vec in raw_emb_cache.items()
+                            if vec and len(vec) == expected_dim
+                        }
+                        logger.debug(f"Embedding 缓存命中: {len(illust_embeddings_cache)}/{len(illust_ids)}")
             except Exception as e:
                 logger.warning(f"语义匹配初始化失败: {e}")
                 user_embedding = None
-        
-        scored_result = []
-        uncached_embeddings = []  # 待计算的作品 Embedding
-        
+
+        # 批量补算缺失的作品 Embedding（先算完语义分再做 min_match_score 过滤，避免纯语义召回被提前误杀）
+        if user_embedding and self.embedder:
+            missing_illusts = [ill for ill in unique_result if ill.id not in illust_embeddings_cache]
+            if missing_illusts:
+                try:
+                    texts = [", ".join(ill.tags[:10]) for ill in missing_illusts]
+                    embeddings = await self.embedder.embed_batch(texts)
+                    expected_dim = len(user_embedding)
+                    to_save = []
+                    for ill, emb in zip(missing_illusts, embeddings):
+                        if emb and len(emb) == expected_dim:
+                            illust_embeddings_cache[ill.id] = emb
+                            to_save.append((ill.id, emb, self.embedder.model))
+                    if to_save:
+                        await db.save_illust_embeddings_batch(to_save)
+                        logger.info(f"已缓存 {len(to_save)} 个作品 Embedding")
+                except Exception as e:
+                    logger.error(f"批量 Embedding 计算失败: {e}")
+
+        # 5. 计算展示匹配度 (display_match_map) 与初始排序分 (rank_score_map)
+        display_match_map: dict[int, float] = {}
+        rank_score_map: dict[int, float] = {}
+        scored_result: list[tuple[Illust, float]] = []
+
         for illust in unique_result:
             if xp_profile:
-                score = calculate_match_score(illust, xp_profile, negative_profile)
-                
-                # 画师权重加成：关注画师的作品额外加成
-                if illust.user_id in self.subscribed_artists:
-                    score = min(score + self.artist_boost, 1.0)
-                
-                if score < self.min_match_score:
-                    continue
+                display_tag, raw_tag = calculate_match_score(
+                    illust, xp_profile, negative_profile, ai_cache=ai_cache, return_raw=True
+                )
             else:
-                score = 0.0
-                # 无 XP 时，关注画师也给予基础分
-                if illust.user_id in self.subscribed_artists:
-                    score = self.artist_boost
-            
-            # 语义匹配加成 (可选)
-            semantic_score = 0.0
+                display_tag, raw_tag = 0.0, 0.0
+
+            # 融合语义分（若有）
+            display_match = display_tag
+            raw_match = raw_tag
             if user_embedding and self.embedder:
                 illust_emb = illust_embeddings_cache.get(illust.id)
                 if illust_emb:
-                    # 使用缓存
                     similarity = self.embedder.cosine_similarity(user_embedding, illust_emb)
                     semantic_score = self.embedder.normalize_similarity(similarity)
-                else:
-                    # 记录需要计算的作品
-                    uncached_embeddings.append((illust, score))
-                    continue  # 跳过，后面批量处理
-                
-                # 加权组合: (1-semantic_weight)*tag_score + semantic_weight*semantic_score
-                semantic_weight = self.embedder.semantic_weight
-                score = (1 - semantic_weight) * score + semantic_weight * semantic_score
-            
-            # 来源加成 (借鉴 X 算法 OON Scorer)
+                    sw = self.embedder.semantic_weight
+                    display_match = max(0.0, min(1.0, (1.0 - sw) * display_tag + sw * semantic_score))
+                    raw_match = (1.0 - sw) * raw_tag + sw * semantic_score
+
+            # 关注画师加成（用于匹配度保底与排序）
+            is_subscribed = illust.user_id in self.subscribed_artists
+            if is_subscribed:
+                display_match = min(1.0, display_match + self.artist_boost)
+                raw_match = raw_match + self.artist_boost
+
+            # 融合语义与关注加成后再应用 min_match_score 过滤
+            if xp_profile and display_match < self.min_match_score:
+                continue
+
+            display_match_map[illust.id] = display_match
+
+            # 画师历史好感度平滑项
+            artist_score = artist_scores.get(illust.user_id, 0.0)
+            artist_term = 0.1 * math.tanh(artist_score / 3.0) if artist_score != 0.0 else 0.0
+
+            # 来源加成（仅缩放正分，保留负向压制与负画师分区分度，不反向提权）
             source = getattr(illust, 'source', 'xp_search')
-            source_multiplier = self.source_boost.get(source, 1.0)
-            score *= source_multiplier
-            
-            scored_result.append((illust, score))
-        
-        # 批量计算未缓存的作品 Embedding
-        if uncached_embeddings and user_embedding and self.embedder:
-            try:
-                texts = [", ".join(ill.tags[:10]) for ill, _ in uncached_embeddings]
-                embeddings = await self.embedder.embed_batch(texts)
-                
-                to_save = []
-                for i, (illust, tag_score) in enumerate(uncached_embeddings):
-                    emb = embeddings[i]
-                    if emb:
-                        to_save.append((illust.id, emb, self.embedder.model))
-                        similarity = self.embedder.cosine_similarity(user_embedding, emb)
-                        semantic_score = self.embedder.normalize_similarity(similarity)
-                        semantic_weight = self.embedder.semantic_weight
-                        score = (1 - semantic_weight) * tag_score + semantic_weight * semantic_score
-                    else:
-                        score = tag_score
-                    
-                    # 来源加成
-                    source = getattr(illust, 'source', 'xp_search')
-                    source_multiplier = self.source_boost.get(source, 1.0)
-                    score *= source_multiplier
-                    
-                    scored_result.append((illust, score))
-                
-                # 保存新计算的 Embedding
-                if to_save:
-                    await db.save_illust_embeddings_batch(to_save)
-                    logger.info(f"已缓存 {len(to_save)} 个作品 Embedding")
-                    
-            except Exception as e:
-                logger.error(f"批量 Embedding 计算失败: {e}")
-                # Fallback: 只用 Tag 分数
-                for illust, tag_score in uncached_embeddings:
-                    source = getattr(illust, 'source', 'xp_search')
-                    source_multiplier = self.source_boost.get(source, 1.0)
-                    scored_result.append((illust, tag_score * source_multiplier))
-        
-        # 6. 综合排序：match_score * weight + normalized_bookmark * (1-weight) + 随机打散
-        if scored_result:
-            import random
-            max_bookmark = max(item[0].bookmark_count for item in scored_result) or 1
-            
-            def sort_key(item):
-                illust, score = item
-                normalized_bookmark = illust.bookmark_count / max_bookmark
-                base_score = score * self.match_weight + normalized_bookmark * (1 - self.match_weight)
-                # 随机打散：添加随机噪声使每次排序结果不同
-                if self.shuffle_factor > 0:
-                    noise = random.uniform(-self.shuffle_factor, self.shuffle_factor)
-                    return base_score + noise
-                return base_score
-            
-            scored_result.sort(key=sort_key, reverse=True)
-        
-        # 构建 illust -> score 的映射
-        score_map = {item[0].id: item[1] for item in scored_result}
+            source_multiplier = float(self.source_boost.get(source, 1.0))
+            base_rank = _scale_positive_only(raw_match + artist_term, source_multiplier)
+
+            rank_score_map[illust.id] = base_rank
+            scored_result.append((illust, base_rank))
+
+        if not scored_result:
+            logger.info("过滤后剩余 0 个作品")
+            return []
+
+        # 6. 热度融合：对数收藏数 + 安全收藏率（持久化写回 rank_score_map，后续步骤不再丢失）
+        max_bookmark = max((ill.bookmark_count for ill, _ in scored_result), default=0)
+        log_max_bookmark = math.log1p(max_bookmark) if max_bookmark > 0 else 0.0
+
+        updated_scored: list[tuple[Illust, float]] = []
+        for illust, base_rank in scored_result:
+            if log_max_bookmark > 0:
+                log_bm = math.log1p(max(0, illust.bookmark_count)) / log_max_bookmark
+                if illust.view_count and illust.view_count > 0:
+                    bm_ratio = min(1.0, (illust.bookmark_count / max(illust.view_count, 100)) / 0.15)
+                    pop_score = 0.7 * log_bm + 0.3 * bm_ratio
+                else:
+                    pop_score = log_bm
+            else:
+                pop_score = 0.0
+
+            combined = base_rank * self.match_weight + pop_score * (1.0 - self.match_weight)
+            rank_score_map[illust.id] = combined
+            updated_scored.append((illust, combined))
+
+        updated_scored.sort(key=lambda x: x[1], reverse=True)
+        scored_result = updated_scored
         sorted_illusts = [item[0] for item in scored_result]
-        
-        # 6.1 AI 精排 (可选) - 使用 LLM 对候选作品进行二次评分
+
+        # 6.1 AI 精排 (可选) — 仅重排 Top-K 并在 [min_topk_base, max_topk_base] 内保序重映射
         if self.ai_scorer and self.ai_scorer.enabled and xp_profile:
             try:
                 candidates_for_ai = sorted_illusts[:self.ai_scorer.max_candidates]
-                if len(candidates_for_ai) > 5:  # 至少需要一定数量才有意义
-                    # 获取近期反馈
+                if len(candidates_for_ai) > 5:
                     recent_likes = await db.get_recent_liked_tags(limit=5)
                     recent_dislikes = await db.get_recent_disliked_tags(limit=5)
                     
@@ -392,115 +442,154 @@ class ContentFilter:
                     )
                     
                     if ai_scores:
-                        # 混合 AI 分数和基础分数
-                        score_map = self.ai_scorer.blend_scores(score_map, ai_scores)
-                        # 重新排序
-                        scored_result = [(ill, score_map.get(ill.id, 0)) for ill in sorted_illusts]
+                        topk_base = {ill.id: rank_score_map[ill.id] for ill in candidates_for_ai}
+                        blended_topk = self.ai_scorer.blend_scores(topk_base, ai_scores)
+
+                        base_vals = list(topk_base.values())
+                        blended_vals = list(blended_topk.values())
+                        min_base, max_base = min(base_vals), max(base_vals)
+                        min_blend, max_blend = min(blended_vals), max(blended_vals)
+
+                        if max_blend > min_blend:
+                            target_low = min_base
+                            target_high = max_base if max_base > min_base else (min_base + 1e-4)
+                            span_blend = max_blend - min_blend
+                            span_target = target_high - target_low
+                            for iid, b_val in blended_topk.items():
+                                rank_score_map[iid] = target_low + ((b_val - min_blend) / span_blend) * span_target
+                        else:
+                            # 所有混合分相等，跳过重映射防除零
+                            pass
+
+                        scored_result = [(ill, rank_score_map[ill.id]) for ill in sorted_illusts]
                         scored_result.sort(key=lambda x: x[1], reverse=True)
                         sorted_illusts = [item[0] for item in scored_result]
-                        logger.info("AI 精排已应用")
+                        logger.info("AI 精排已应用（Top-K 保序区间重映射）")
             except Exception as e:
                 logger.warning(f"AI 精排失败: {e}")
-        
-        # 7. 多样性控制：画师多样性衰减 + 硬性限制
-        # 借鉴 X 算法 AuthorDiversityScorer: 同一画师后续作品分数递减
+
+        # 7. 多样性控制：先画师多样性衰减（仅缩放正分），再施加随机打散，最后单画师硬性上限
         if self.diversity_enabled:
-            # 应用画师多样性衰减
-            artist_position = {}  # 记录每个画师已出现的位置
+            artist_position: dict[int, int] = {}
             for illust, score in scored_result:
                 pos = artist_position.get(illust.user_id, 0)
-                # 衰减公式: (1.0 - floor) × decay^position + floor
                 multiplier = (1.0 - self.diversity_floor) * (self.diversity_decay ** pos) + self.diversity_floor
-                new_score = score * multiplier
-                score_map[illust.id] = new_score
+                rank_score_map[illust.id] = _scale_positive_only(score, multiplier)
                 artist_position[illust.user_id] = pos + 1
             
-            # 重新排序
-            scored_result = [(ill, score_map[ill.id]) for ill, _ in scored_result]
+            scored_result = [(ill, rank_score_map[ill.id]) for ill, _ in scored_result]
             scored_result.sort(key=lambda x: x[1], reverse=True)
-            sorted_illusts = [item[0] for item in scored_result]
+
+        # 随机打散：放在 AuthorDiversity 之后，避免次优作品被噪声抖到 pos=0 逃逸衰减
+        if self.shuffle_factor > 0:
+            scored_result = [
+                (ill, score + random.uniform(-self.shuffle_factor, self.shuffle_factor))
+                for ill, score in scored_result
+            ]
+            scored_result.sort(key=lambda x: x[1], reverse=True)
+
+        sorted_illusts = [item[0] for item in scored_result]
         
-        # 硬性限制每个画师的作品数
-        artist_count = {}
-        diverse_result = []
+        # 硬性限制每个画师的作品数，并将纯内容匹配度 display_match 赋给 illust.match_score
+        artist_count: dict[int, int] = {}
+        diverse_result: list[Illust] = []
         for illust in sorted_illusts:
             count = artist_count.get(illust.user_id, 0)
             if count < self.max_per_artist:
-                # 将匹配度附加到对象上（动态属性）
-                illust.match_score = score_map.get(illust.id, 0.0)
+                illust.match_score = display_match_map.get(illust.id, 0.0)
                 diverse_result.append(illust)
                 artist_count[illust.user_id] = count + 1
         
-        # 7. 探索比例：从后半部分随机抽取一些"潜力股"
+        # 8. 探索比例与每日上限
         if self.exploration_ratio > 0 and len(diverse_result) > self.daily_limit:
-            import random
             explore_count = int(self.daily_limit * self.exploration_ratio)
             main_count = self.daily_limit - explore_count
             
-            # 前 main_count 个是高分作品
             main_result = diverse_result[:main_count]
-            
-            # 从后半部分随机抽取 explore_count 个
-            candidate_pool = diverse_result[main_count:main_count * 3]  # 后续 2 倍候选
+            candidate_pool = diverse_result[main_count:main_count * 3]
             if len(candidate_pool) >= explore_count:
                 explore_picks = random.sample(candidate_pool, explore_count)
             else:
                 explore_picks = candidate_pool
             
-            # 混合并打散
             final_result = main_result + explore_picks
-            random.shuffle(final_result)  # 打散顺序，避免探索推荐集中在末尾
+            random.shuffle(final_result)
             logger.info(f"探索推荐: 混入 {len(explore_picks)} 个潜力作品")
         else:
-            # 8. 每日上限
             final_result = diverse_result[:self.daily_limit]
         
         # 记录匹配度日志
         if xp_profile and scored_result:
             top_3 = scored_result[:3]
-            log_items = [f"{i[0].title[:10]}(score={i[1]:.2f})" for i in top_3]
-            logger.info(f"匹配度 Top3: {', '.join(log_items)}")
+            log_items = [
+                f"{i[0].title[:10]}(match={display_match_map.get(i[0].id, 0.0):.2f}, rank={i[1]:.2f})"
+                for i in top_3
+            ]
+            logger.info(f"排序 Top3: {', '.join(log_items)}")
         
         logger.info(f"过滤后剩余 {len(final_result)} 个作品 (涉及 {len(artist_count)} 个画师)")
         return final_result
     
-    def check_illust(self, illust: Illust) -> bool:
-        """检查单个作品是否满足基本过滤条件 (Blacklist, AI, R18, Time)"""
-        # 1. 基础有效性
-        if not illust.id: return False
+    def check_illust(
+        self,
+        illust: Illust,
+        ai_cache: Optional[dict[str, str | None]] = None
+    ) -> bool:
+        """检查单个作品是否满足基本过滤条件 (Blocked Artist, Blacklist, AI, R18, Time)"""
+        if not illust.id:
+            return False
+
+        if illust.user_id in self.blocked_artists:
+            return False
         
-        # 2. 时间过滤 (如果配置)
         if self.min_create_days > 0:
-            from datetime import datetime, timedelta
             time_threshold = datetime.now(illust.create_date.tzinfo) - timedelta(days=self.min_create_days)
             if illust.create_date < time_threshold:
                 return False
 
-        # 3. R-18G / Blacklist
-        if self._has_blacklisted_tag(illust):
+        if self._has_blacklisted_tag(illust, ai_cache=ai_cache):
             return False
             
-        # 4. AI 排除
         if self.exclude_ai and illust.ai_type == 2:
             return False
             
-        # 5. R-18 Mode
         mode_str = str(self.r18_mode).lower()
         if mode_str in ("true", "r18_only", "pure"):
-            if not illust.is_r18: return False
+            if not illust.is_r18:
+                return False
         elif mode_str in ("safe", "18-", "clean"):
-            if illust.is_r18: return False
+            if illust.is_r18:
+                return False
             
         return True
 
-    def _has_blacklisted_tag(self, illust: Illust) -> bool:
-        """检查是否包含黑名单Tag"""
+    def _has_blacklisted_tag(
+        self,
+        illust: Illust,
+        blacklist: Optional[set[str]] = None,
+        ai_cache: Optional[dict[str, str | None]] = None
+    ) -> bool:
+        """检查是否包含黑名单Tag（同时匹配原始小写、normalize_tag 及 AI 归并结果）"""
+        target_blacklist = blacklist if blacklist is not None else self.blacklist_tags
         for tag in illust.tags:
-            if tag.lower() in self.blacklist_tags:
+            if not tag:
+                continue
+            raw_lower = tag.strip().lower()
+            if raw_lower in target_blacklist:
                 return True
+            norm = normalize_tag(tag)
+            if norm and norm in target_blacklist:
+                return True
+            if ai_cache:
+                resolved = resolve_tag_with_cache(tag, ai_cache)
+                if resolved and resolved in target_blacklist:
+                    return True
         return False
     
     async def add_to_blacklist(self, tag: str):
         """动态添加黑名单Tag"""
-        self.blacklist_tags.add(tag.lower())
+        self.blacklist_tags.add(tag.strip().lower())
+        norm = normalize_tag(tag)
+        if norm:
+            self.blacklist_tags.add(norm)
         logger.info(f"Tag '{tag}' 已加入黑名单")
