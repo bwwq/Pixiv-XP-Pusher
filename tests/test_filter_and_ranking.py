@@ -213,6 +213,57 @@ class FilterAndRankingTests(unittest.IsolatedAsyncioTestCase):
         scores = await scorer.score_candidates([_make_illust(101, ["white_hair"])], {"white_hair": 5.0})
         self.assertEqual(scores, {101: 0.9})
 
+    async def test_embedder_multi_interest_clusters_and_telegram_badrequest_no_retry(self):
+        emb = Embedder({"enabled": False, "provider": "openai", "model": "test-emb"})
+        emb.enabled = True
+
+        # 两组正交兴趣标签（每组 4 个）
+        vec_map = {
+            "ark1": [1.0, 0.0, 0.0],
+            "ark2": [0.99, 0.05, 0.0],
+            "ark3": [0.98, -0.05, 0.0],
+            "ark4": [0.99, 0.0, 0.05],
+            "gen1": [0.0, 1.0, 0.0],
+            "gen2": [0.05, 0.99, 0.0],
+            "gen3": [-0.05, 0.98, 0.0],
+            "gen4": [0.0, 0.99, 0.05],
+        }
+
+        async def fake_embed_batch(texts, chunk_size=64):
+            return [vec_map[t] for t in texts]
+
+        emb.embed_batch = fake_embed_batch
+        tags = list(vec_map.keys())
+        weights = [5.0] * 4 + [4.0] * 4
+        centers = await emb.embed_tag_clusters(tags, weights=weights, max_clusters=4)
+        self.assertIsNotNone(centers)
+        self.assertEqual(len(centers), 2)
+
+        # 单一方向作品与多兴趣中心最大余弦应接近 1.0（不会被另一组兴趣稀释成 ~0.7）
+        sim_ark = emb.max_cosine_similarity(centers, [1.0, 0.0, 0.0])
+        sim_gen = emb.max_cosine_similarity(centers, [0.0, 1.0, 0.0])
+        sim_other = emb.max_cosine_similarity(centers, [0.0, 0.0, 1.0])
+        self.assertGreater(sim_ark, 0.98)
+        self.assertGreater(sim_gen, 0.98)
+        self.assertLess(sim_other, 0.1)
+        # 兼容旧版单向量格式
+        self.assertAlmostEqual(emb.max_cosine_similarity([1.0, 0.0, 0.0], [1.0, 0.0, 0.0]), 1.0, places=5)
+
+        # Telegram _retry_on_flood 遇到 BadRequest 不应重试 3 次
+        from telegram.error import BadRequest
+        from notifier.telegram import _retry_on_flood
+
+        calls = 0
+
+        async def fail_bad_request():
+            nonlocal calls
+            calls += 1
+            raise BadRequest("Failed to get http url content")
+
+        with self.assertRaises(BadRequest):
+            await _retry_on_flood(fail_bad_request, max_retries=3)
+        self.assertEqual(calls, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

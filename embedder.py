@@ -207,6 +207,113 @@ class Embedder:
         # 普通标签：直接拼接 (取前 10 个)
         text = ", ".join(tags[:10])
         return await self.embed_text(text)
+
+    async def embed_tag_clusters(
+        self,
+        tags: list[str],
+        weights: Optional[list[float]] = None,
+        max_clusters: int = 4,
+    ) -> Optional[list[list[float]]]:
+        """
+        将用户核心标签列表聚类为多个兴趣子中心 (Weighted Spherical K-Means)，
+        避免将互斥或跨度大的 XP（如不同 IP/体型偏好）平均为单一模糊向量。
+        仅发起 1 次 embed_batch 请求，不增加额外 API 成本。
+        """
+        if not tags or not self.enabled:
+            return None
+
+        if weights and len(weights) == len(tags):
+            paired = [(t, float(w)) for t, w in zip(tags, weights) if t and float(w) > 0]
+            paired.sort(key=lambda x: x[1], reverse=True)
+        else:
+            paired = [(t, 1.0) for t in tags if t]
+
+        if not paired:
+            return None
+
+        top_paired = paired[:24]
+        top_texts = [t for t, _ in top_paired]
+        top_weights = [w for _, w in top_paired]
+
+        vectors = await self.embed_batch(top_texts)
+        valid_vecs: list[np.ndarray] = []
+        valid_weights: list[float] = []
+        expected_dim = None
+        for vec, w in zip(vectors, top_weights):
+            if not vec:
+                continue
+            arr = np.asarray(vec, dtype=np.float64)
+            norm = np.linalg.norm(arr)
+            if norm <= 0:
+                continue
+            if expected_dim is None:
+                expected_dim = arr.shape
+            elif arr.shape != expected_dim:
+                continue
+            valid_vecs.append(arr / norm)
+            valid_weights.append(w)
+
+        if not valid_vecs:
+            return None
+
+        X = np.stack(valid_vecs)  # (N, D), unit-normalized
+        W = np.asarray(valid_weights, dtype=np.float64)
+        n = len(valid_vecs)
+
+        # 标签数较少时退化为单个加权均值向量
+        k = min(max(1, int(max_clusters)), max(1, n // 4)) if n >= 6 and max_clusters > 1 else 1
+        if k <= 1:
+            mean_v = np.average(X, axis=0, weights=W)
+            norm = np.linalg.norm(mean_v)
+            if norm > 0:
+                mean_v = mean_v / norm
+            return [mean_v.tolist()]
+
+        # 确定性初始化：第 1 个中心取最高权重标签，后续选与已有中心最大相似度最小的标签（最远点采样）
+        centers = [X[0]]
+        chosen_indices = {0}
+        for _ in range(1, k):
+            sims_to_existing = np.max(X @ np.stack(centers).T, axis=1)
+            # 轻微偏好高权重但语义最分散的标签
+            best_idx = None
+            best_score = float("inf")
+            for idx in range(n):
+                if idx in chosen_indices:
+                    continue
+                score = float(sims_to_existing[idx])
+                if score < best_score:
+                    best_score = score
+                    best_idx = idx
+            if best_idx is None:
+                break
+            chosen_indices.add(best_idx)
+            centers.append(X[best_idx])
+
+        C = np.stack(centers)
+        actual_k = len(C)
+
+        # 20 轮加权球面 K-Means 迭代
+        for _ in range(20):
+            assign = np.argmax(X @ C.T, axis=1)
+            new_centers = []
+            changed = False
+            for j in range(actual_k):
+                mask = (assign == j)
+                if np.any(mask):
+                    sub_mean = np.average(X[mask], axis=0, weights=W[mask])
+                    norm = np.linalg.norm(sub_mean)
+                    if norm > 0:
+                        sub_mean = sub_mean / norm
+                    if not np.allclose(sub_mean, C[j], atol=1e-6):
+                        changed = True
+                    new_centers.append(sub_mean)
+                else:
+                    new_centers.append(C[j])
+            C = np.stack(new_centers)
+            if not changed:
+                break
+
+        return [c.tolist() for c in C]
     
     async def embed_batch(self, texts: list[str], chunk_size: int = 64) -> list[Optional[list[float]]]:
         """
@@ -280,6 +387,18 @@ class Embedder:
             return 0.0
         
         return float(dot_product / (norm_a * norm_b))
+
+    @classmethod
+    def max_cosine_similarity(cls, user_embedding, item_embedding: list[float]) -> float:
+        """
+        计算作品向量与用户画像向量（兼容单向量 list[float] 与多兴趣中心 list[list[float]]）的最高余弦相似度。
+        """
+        if not user_embedding or not item_embedding:
+            return 0.0
+        if isinstance(user_embedding[0], list):
+            sims = [cls.cosine_similarity(center, item_embedding) for center in user_embedding if center]
+            return max(sims) if sims else 0.0
+        return cls.cosine_similarity(user_embedding, item_embedding)
     
     def normalize_similarity(self, similarity: float) -> float:
         """

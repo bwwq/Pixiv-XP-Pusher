@@ -418,10 +418,23 @@ class ContentFetcher:
         
         return selected
     
+    async def _resolve_popularity_probe_tag(self, tag: str) -> str:
+        """解析更贴合 Pixiv 真实标签体系的探测词（优先真实高频日文原词，其次翻译主词，最后回退原标签）"""
+        raw_tag = await db.get_best_search_tag(tag)
+        if raw_tag and raw_tag.lower() != tag.lower() and " OR " not in raw_tag:
+            return raw_tag
+        expanded = expand_search_query(tag).strip("() ")
+        if expanded:
+            first_term = expanded.split(" OR ")[0].strip()
+            if first_term:
+                return first_term
+        return tag
+
     async def _get_dynamic_threshold(self, tag: str, base: int) -> int:
         """
         基于热度的动态阈值 (Dynamic Threshold)
         - 内存缓存 + SQLite 7天持久化缓存 + 按 Tag 粒度锁消除并发惊群
+        - 探测时自动转换为 Pixiv 高频日文原词，避免英文 Danbooru 标签探测返回 0 导致门槛失效
         - 严格禁用 date_desc 降级，避免把刚发布的低收藏新图写入 7 天热度缓存
         """
         if tag in self._search_max_bookmarks_cache:
@@ -438,12 +451,20 @@ class ContentFetcher:
                         self._search_max_bookmarks_cache[tag] = max_bookmarks
                     else:
                         try:
+                            probe_tag = await self._resolve_popularity_probe_tag(tag)
                             top_illusts = await self.client.search_illusts(
-                                tags=[tag],
+                                tags=[probe_tag],
                                 limit=1,
                                 allow_date_fallback=False,
                                 max_pages=1,
                             )
+                            if not top_illusts and probe_tag != tag:
+                                top_illusts = await self.client.search_illusts(
+                                    tags=[tag],
+                                    limit=1,
+                                    allow_date_fallback=False,
+                                    max_pages=1,
+                                )
                             if top_illusts:
                                 max_bookmarks = top_illusts[0].bookmark_count
                                 await db.save_tag_popularity(tag, max_bookmarks)
@@ -720,55 +741,84 @@ class ContentFetcher:
 
     async def fetch_content(self, xp_tags: list[tuple[str, float]], total_limit: int = 200) -> list[Illust]:
         """
-        统一内容获取入口 (MAB 调度)
+        统一内容获取入口 (MAB 调度 + 稀缺策略配额溢出回补)
+        - Phase 1 先执行供给受限策略（subscription / engagement_artists / ranking）
+        - 将 Phase 1 未用完的配额自动回补给弹性策略（xp_search / related），避免候选池缩水压缩精排空间
         """
         quotas = await self.select_strategies(total_limit)
         
-        tasks = []
-        task_names = []
-        
-        # 1. XP 搜索
-        if quotas.get("xp_search", 0) > 0:
-            tasks.append(self.discover(xp_tags, limit=quotas["xp_search"]))
-            task_names.append("xp_search")
-            
-        # 2. 订阅
+        all_illusts: list[Illust] = []
+        result_counts: dict[str, int] = {}
+
+        # Phase 1: 供给受限策略（关注时间轴 / 互动画师 / 排行榜）
+        phase1_tasks = []
+        phase1_names = []
         if quotas.get("subscription", 0) > 0:
-            tasks.append(self.check_subscriptions(limit=quotas["subscription"]))
-            task_names.append("subscription")
-        
-        # 3. 排行榜
+            phase1_tasks.append(self.check_subscriptions(limit=quotas["subscription"]))
+            phase1_names.append("subscription")
         if quotas.get("ranking", 0) > 0 and self.ranking_enabled:
-            tasks.append(self.fetch_ranking_with_limit(quotas["ranking"]))
-            task_names.append("ranking")
-            
-        # 4. 关联推荐
-        if quotas.get("related", 0) > 0:
-            tasks.append(self.discover_related(xp_tags, limit=quotas["related"]))
-            task_names.append("related")
-        
-        # 5. 互动画师发现
+            phase1_tasks.append(self.fetch_ranking_with_limit(quotas["ranking"]))
+            phase1_names.append("ranking")
         if quotas.get("engagement_artists", 0) > 0:
-            tasks.append(self.discover_from_engaged_artists(xp_tags, limit=quotas["engagement_artists"]))
-            task_names.append("engagement_artists")
-            
-        results = await asyncio.gather(*tasks, return_exceptions=True)
-        
-        all_illusts = []
-        result_counts = {}
-        
-        for i, result in enumerate(results):
-            name = task_names[i]
-            if isinstance(result, Exception):
-                logger.error(f"策略 {name} 执行异常: {result}")
-                result_counts[name] = 0
-                continue
-            
-            illusts = result if isinstance(result, list) else []
-            for ill in illusts:
-                ill.source = name
-            all_illusts.extend(illusts)
-            result_counts[name] = len(illusts)
+            phase1_tasks.append(self.discover_from_engaged_artists(xp_tags, limit=quotas["engagement_artists"]))
+            phase1_names.append("engagement_artists")
+
+        surplus = 0
+        if phase1_tasks:
+            p1_results = await asyncio.gather(*phase1_tasks, return_exceptions=True)
+            for name, result in zip(phase1_names, p1_results):
+                if isinstance(result, Exception):
+                    logger.error(f"策略 {name} 执行异常: {result}")
+                    result_counts[name] = 0
+                    surplus += quotas.get(name, 0)
+                    continue
+                illusts = result if isinstance(result, list) else []
+                for ill in illusts:
+                    ill.source = name
+                all_illusts.extend(illusts)
+                result_counts[name] = len(illusts)
+                surplus += max(0, quotas.get(name, 0) - len(illusts))
+
+        # Phase 2: 弹性策略（xp_search / related），承接 Phase 1 溢出配额
+        elastic_quotas: dict[str, int] = {}
+        for s in ("xp_search", "related"):
+            if quotas.get(s, 0) > 0:
+                elastic_quotas[s] = quotas[s]
+
+        if surplus > 0 and elastic_quotas:
+            if "xp_search" in elastic_quotas and "related" in elastic_quotas:
+                # 关联策略最多适度增补（上限 45 且不超过余量 1/3），其余主要回补给 XP 搜索
+                related_cap = max(elastic_quotas["related"], min(45, elastic_quotas["related"] + surplus // 3))
+                add_related = min(surplus, max(0, related_cap - elastic_quotas["related"]))
+                add_xp = surplus - add_related
+                elastic_quotas["related"] += add_related
+                elastic_quotas["xp_search"] += add_xp
+            else:
+                only_s = next(iter(elastic_quotas))
+                elastic_quotas[only_s] += surplus
+            logger.info(f"配额溢出回补: 供给受限策略释放 {surplus} -> 调整后弹性配额 {elastic_quotas}")
+
+        phase2_tasks = []
+        phase2_names = []
+        if elastic_quotas.get("xp_search", 0) > 0:
+            phase2_tasks.append(self.discover(xp_tags, limit=elastic_quotas["xp_search"]))
+            phase2_names.append("xp_search")
+        if elastic_quotas.get("related", 0) > 0:
+            phase2_tasks.append(self.discover_related(xp_tags, limit=elastic_quotas["related"]))
+            phase2_names.append("related")
+
+        if phase2_tasks:
+            p2_results = await asyncio.gather(*phase2_tasks, return_exceptions=True)
+            for name, result in zip(phase2_names, p2_results):
+                if isinstance(result, Exception):
+                    logger.error(f"策略 {name} 执行异常: {result}")
+                    result_counts[name] = 0
+                    continue
+                illusts = result if isinstance(result, list) else []
+                for ill in illusts:
+                    ill.source = name
+                all_illusts.extend(illusts)
+                result_counts[name] = len(illusts)
         
         counts_str = ", ".join(f"{k}={v}" for k, v in result_counts.items())
         logger.info(f"策略获取汇总: {counts_str}")
@@ -776,17 +826,28 @@ class ContentFetcher:
         return all_illusts
 
     async def fetch_ranking_with_limit(self, limit: int) -> list[Illust]:
-        """支持自定义 Limit 的排行榜抓取"""
+        """支持自定义 Limit 的排行榜抓取（提前去重并过滤已推送作品）"""
         if not self.ranking_enabled or limit <= 0:
             return []
             
-        all_illusts = []
+        all_illusts: list[Illust] = []
+        seen_ids: set[int] = set()
         for mode in self.ranking_modes:
             try:
-                mode_limit = max(1, limit // max(1, len(self.ranking_modes)))
+                # 稍微多取一点余量以便过滤已推送后仍尽量满足 limit
+                mode_limit = max(3, math.ceil(limit * 1.5 / max(1, len(self.ranking_modes))))
                 illusts = await self.client.get_ranking(mode=mode, limit=mode_limit)
-                all_illusts.extend(illusts)
+                for ill in illusts:
+                    if ill.id not in seen_ids:
+                        seen_ids.add(ill.id)
+                        all_illusts.append(ill)
             except Exception as e:
                 logger.error(f"获取 {mode} 排行榜失败: {e}")
+
+        if all_illusts:
+            pushed_ids = await db.get_pushed_ids_batch([ill.id for ill in all_illusts])
+            if pushed_ids:
+                all_illusts = [ill for ill in all_illusts if ill.id not in pushed_ids]
+
         return all_illusts[:limit]
 
