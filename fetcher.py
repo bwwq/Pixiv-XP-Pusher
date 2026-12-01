@@ -490,10 +490,18 @@ class ContentFetcher:
             return {s: 0 for s in strategies}
 
         scores: dict[str, float] = {}
+        effective_window = 200.0
         for strategy in strategies:
             s, total = await db.get_strategy_stats(strategy)
-            f = max(0, total - s)  # 防止历史脏数据导致 Beta 参数 <= 0
-            scores[strategy] = random.betavariate(s + 2, f + 2)
+            s_val = max(0.0, float(s))
+            total_val = max(s_val, float(total))
+            f_val = max(0.0, total_val - s_val)  # 防止历史脏数据导致 Beta 参数 <= 0
+            # 等效窗口归一化：保留历史胜率比例，同时防止上千样本固化 Beta 分布失去探索弹性
+            if total_val > effective_window:
+                scale = effective_window / total_val
+                s_val *= scale
+                f_val *= scale
+            scores[strategy] = random.betavariate(s_val + 2.0, f_val + 2.0)
             
         total_score = sum(scores.values()) or 1.0
         ratios = {k: v / total_score for k, v in scores.items()}

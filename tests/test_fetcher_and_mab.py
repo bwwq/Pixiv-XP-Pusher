@@ -333,6 +333,31 @@ class FetcherAndMabTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(recorded_limits["xp_search"], 150)
         self.assertEqual(len(items), 5 + 45 + 150)
 
+    async def test_mab_decay_strategy_stats_and_effective_window(self):
+        async with db.connect_db() as conn:
+            await conn.execute(
+                "INSERT INTO strategy_stats (strategy, success_count, total_count) VALUES (?, ?, ?)",
+                ("related", 100, 2000),
+            )
+            await conn.execute(
+                "INSERT INTO strategy_stats (strategy, success_count, total_count) VALUES (?, ?, ?)",
+                ("xp_search", 10, 100),
+            )
+            await conn.commit()
+
+        decayed = await db.decay_strategy_stats(max_total=200, decay_factor=0.9)
+        self.assertEqual(decayed, 1)
+        # 2000 -> 1800, 100 -> 90（保持 5% 胜率不变）；小样本 xp_search 保持不动
+        self.assertEqual(await db.get_strategy_stats("related"), (90, 1800))
+        self.assertEqual(await db.get_strategy_stats("xp_search"), (10, 100))
+
+        # select_strategies 应对大样本应用等效窗口，不报错且正确分配总配额
+        fetcher = ContentFetcher(client=None, strategies=["related", "xp_search"], mab_limits={"min_quota": 0.1, "max_quota": 0.8})
+        quotas = await fetcher.select_strategies(100)
+        self.assertEqual(sum(quotas.values()), 100)
+        self.assertGreaterEqual(quotas["related"], 10)
+        self.assertGreaterEqual(quotas["xp_search"], 10)
+
 
 if __name__ == "__main__":
     unittest.main()
