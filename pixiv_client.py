@@ -121,6 +121,7 @@ class PixivClient:
             on_batch: 每批次回调 (items, next_url)
             start_url: 起始URL（用于高效断点续传）
         """
+        self.last_bookmarks_reached_eof = False
         if private and not self._logged_in:
             logger.warning("获取私密收藏需要登录")
             return []
@@ -133,6 +134,8 @@ class PixivClient:
             next_qs = self.api.parse_qs(start_url)
         
         stop_triggered = False
+        limit_reached = False
+        had_error = False
         skipped_count = 0
         page_count = 0
         
@@ -148,19 +151,24 @@ class PixivClient:
                         )
                 except Exception as e:
                     logger.error(f"API Request Failed: {e}")
+                    had_error = True
                     await asyncio.sleep(5)
                     break
             
             page_count += 1
             
-            current_next_url = result.get("next_url")
-            
-            if not result.get("illusts"):
-                if "error" in result:
+            if not result or not result.get("illusts"):
+                if result and "error" in result:
                     logger.error(f"API错误: {result['error']}")
-                elif len(illusts) == 0 and skipped_count == 0 and not start_url:
-                    logger.warning(f"用户 {user_id} 未返回任何收藏 (restrict={restrict})。请确认账号是否有对应权限或收藏。")
+                    had_error = True
+                else:
+                    if len(illusts) == 0 and skipped_count == 0 and not start_url:
+                        logger.warning(f"用户 {user_id} 未返回任何收藏 (restrict={restrict})。请确认账号是否有对应权限或收藏。")
+                    # 无 error 且无更多作品，视为到达分页末尾
+                    self.last_bookmarks_reached_eof = True
                 break
+
+            current_next_url = result.get("next_url")
             
             new_items = []
             for item in result["illusts"]:
@@ -177,6 +185,7 @@ class PixivClient:
                         continue
                     
                     if len(illusts) + len(new_items) >= limit:
+                        limit_reached = True
                         break
                     
                     new_items.append(illust)
@@ -185,16 +194,17 @@ class PixivClient:
                     continue
             
             # Batch Callback with Cursor
+            # 当本页因触达 limit 而截断时，不推进游标至下一页，避免永久漏掉当页剩余作品
+            cursor_to_save = None if limit_reached else current_next_url
             if on_batch:
                 try:
-                    # 将本次获取后的 next_url 传出去，以便在保存这批数据的同时保存"下一次该从哪读"
-                    await on_batch(new_items, current_next_url)
+                    await on_batch(new_items, cursor_to_save)
                 except Exception as cb_e:
                     logger.error(f"Batch callback failed: {cb_e}")
 
             illusts.extend(new_items)
             
-            if stop_triggered:
+            if stop_triggered or limit_reached:
                 break
             
             # 进度日志
@@ -202,11 +212,13 @@ class PixivClient:
                  logger.info(f"进度: 已获取 {len(illusts)} 新收藏 (已跳过 {skipped_count} 旧收藏)...")
                  await asyncio.sleep(1)
             
-            next_qs = self.api.parse_qs(current_next_url)
+            next_qs = self.api.parse_qs(current_next_url) if current_next_url else None
             if not next_qs:
+                if not had_error:
+                    self.last_bookmarks_reached_eof = True
                 break
         
-        logger.info(f"获取结束: 共获取 {len(illusts)} 个新收藏 (跳过 {skipped_count} 个)")
+        logger.info(f"获取结束: 共获取 {len(illusts)} 个新收藏 (跳过 {skipped_count} 个, eof={self.last_bookmarks_reached_eof})")
         return illusts
     
     @retry_async(max_retries=3)
@@ -215,7 +227,9 @@ class PixivClient:
         tags: list[str],
         bookmark_threshold: int = 0,
         date_range_days: int = 30,  # 默认扩大到 30 天，增加命中率
-        limit: int = 50
+        limit: int = 50,
+        allow_date_fallback: bool = True,
+        max_pages: Optional[int] = None
     ) -> list[Illust]:
         """
         搜索作品
@@ -223,56 +237,77 @@ class PixivClient:
         Args:
             tags: 搜索Tag（AND关系）
             bookmark_threshold: 收藏数阈值
-            date_range_days: 日期范围
+            date_range_days: 日期范围 (<=0 表示不限日期)
             limit: 返回数量
+            allow_date_fallback: popular_desc 失败或无结果时是否降级 date_desc
+            max_pages: 最大翻页数，防止高收藏阈值下无限翻页触发风控
         """
         if not self._logged_in:
             logger.warning("搜索功能需要登录")
             return []
         
         query = " ".join(tags)
-        illusts = []
-        next_qs = None
-        
-        # 计算过滤统计
-        total_fetched = 0
-        filtered_count = 0
-        
-        while len(illusts) < limit:
-            async with self.rate_limiter:
-                if next_qs:
-                    result = await self.api.search_illust(**next_qs)
-                else:
-                    # 动态计算日期范围
-                    if date_range_days > 0:
-                         start_date = (datetime.now() - timedelta(days=date_range_days)).strftime("%Y-%m-%d")
-                    
-                    result = await self.api.search_illust(
-                        word=query,
-                        search_target="partial_match_for_tags",
-                        sort="popular_desc",
-                        start_date=start_date
-                    )
-            
-            if not result.get("illusts"):
-                break
-            
-            batch = result["illusts"]
-            total_fetched += len(batch)
-            
-            for item in batch:
-                if len(illusts) >= limit:
+        page_cap = max_pages if (max_pages and max_pages > 0) else max(3, (limit // 15) + 2)
+
+        async def _run_search(sort_mode: str) -> tuple[list[Illust], int, int, bool]:
+            found: list[Illust] = []
+            next_qs = None
+            total_fetched = 0
+            filtered_count = 0
+            had_api_error = False
+            pages = 0
+            start_date = (
+                (datetime.now() - timedelta(days=date_range_days)).strftime("%Y-%m-%d")
+                if date_range_days > 0 else None
+            )
+
+            while len(found) < limit and pages < page_cap:
+                async with self.rate_limiter:
+                    if next_qs:
+                        result = await self.api.search_illust(**next_qs)
+                    else:
+                        search_kwargs = {
+                            "word": query,
+                            "search_target": "partial_match_for_tags",
+                            "sort": sort_mode,
+                        }
+                        if start_date:
+                            search_kwargs["start_date"] = start_date
+                        result = await self.api.search_illust(**search_kwargs)
+
+                pages += 1
+                if not result or not result.get("illusts"):
+                    if result and "error" in result:
+                        had_api_error = True
+                        logger.warning(f"搜索 '{query}' ({sort_mode}) API 错误: {result['error']}")
                     break
-                illust = self._parse_illust(item)
-                if illust.bookmark_count >= bookmark_threshold:
-                    illusts.append(illust)
-                else:
-                    filtered_count += 1
-            
-            next_qs = self.api.parse_qs(result.get("next_url"))
-            if not next_qs:
-                break
-        
+
+                batch = result["illusts"]
+                total_fetched += len(batch)
+
+                for item in batch:
+                    if len(found) >= limit:
+                        break
+                    illust = self._parse_illust(item)
+                    if illust.bookmark_count >= bookmark_threshold:
+                        found.append(illust)
+                    else:
+                        filtered_count += 1
+
+                next_url = result.get("next_url")
+                next_qs = self.api.parse_qs(next_url) if next_url else None
+                if not next_qs:
+                    break
+
+            return found, total_fetched, filtered_count, had_api_error
+
+        illusts, total_fetched, filtered_count, had_api_error = await _run_search("popular_desc")
+
+        # 仅当允许降级且 popular_desc 无结果或报错（常见于非会员账号）时，回退 date_desc
+        if allow_date_fallback and not illusts and (had_api_error or total_fetched == 0):
+            logger.info(f"搜索 '{query}' popular_desc 无结果/受限，降级为 date_desc 重试")
+            illusts, total_fetched, filtered_count, _ = await _run_search("date_desc")
+
         logger.info(f"搜索 '{query}' (近{date_range_days}天): 获取 {total_fetched} -> 过滤 {filtered_count} -> 保留 {len(illusts)}")
         return illusts
     

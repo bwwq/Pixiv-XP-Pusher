@@ -54,7 +54,7 @@ class AIScorer:
 候选作品:
 {candidates}
 
-返回 JSON 数组，格式: [{{"id": 123, "score": 0.85}}]
+严格返回 JSON 对象，格式: {{"scores": [{{"id": 123, "score": 0.85}}]}}
 只返回 JSON，不要解释。根据标签与用户偏好的匹配程度评分。"""
 
     def __init__(self, config: dict):
@@ -69,6 +69,7 @@ class AIScorer:
         self.model = config.get("model", "gpt-4o-mini")
         self.max_candidates = config.get("max_candidates", 50)
         self.score_weight = config.get("score_weight", 0.3)
+        self.batch_size = config.get("batch_size", 20)
         
         self._client = None
         
@@ -93,6 +94,70 @@ class AIScorer:
             base_url=base_url or None
         )
         logger.info(f"AI Scorer 已初始化 (model={self.model})")
+
+    async def _request_llm(self, prompt: str) -> str:
+        """调用 LLM，优先使用 json_object 模式，若第三方中转不支持则自动降级重试"""
+        common_kwargs = {
+            "model": self.model,
+            "messages": [
+                {"role": "system", "content": "你是推荐系统评分器，只输出合法 JSON。"},
+                {"role": "user", "content": prompt},
+            ],
+            "temperature": 0.3,
+            "max_tokens": 2000,
+        }
+        if getattr(self, "_use_json_mode", True):
+            try:
+                response = await self._client.chat.completions.create(
+                    **common_kwargs,
+                    response_format={"type": "json_object"},
+                )
+                return (response.choices[0].message.content or "").strip()
+            except Exception as e:
+                err_lower = str(e).lower()
+                if "response_format" in err_lower or "json_object" in err_lower or "400" in err_lower:
+                    logger.warning(f"AI Scorer 模型 {self.model} 不支持 json_object，降级普通模式重试")
+                    self._use_json_mode = False
+                else:
+                    raise
+
+        response = await self._client.chat.completions.create(**common_kwargs)
+        return (response.choices[0].message.content or "").strip()
+
+    @staticmethod
+    def _parse_scores(content: str) -> dict[int, float]:
+        """兼容 {'scores': [...]} 对象和 [...] 数组格式，强制将 id 转为 int"""
+        cleaned = content.strip()
+        if "```" in cleaned:
+            parts = cleaned.split("```")
+            if len(parts) >= 2:
+                cleaned = parts[1]
+                if cleaned.startswith("json"):
+                    cleaned = cleaned[4:]
+                cleaned = cleaned.strip()
+
+        parsed = json.loads(cleaned)
+        if isinstance(parsed, dict):
+            items = parsed.get("scores") or parsed.get("results") or []
+        elif isinstance(parsed, list):
+            items = parsed
+        else:
+            items = []
+
+        result: dict[int, float] = {}
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            raw_id = item.get("id")
+            if raw_id is None:
+                continue
+            try:
+                illust_id = int(raw_id)
+                score = float(item.get("score", 0.5))
+            except (TypeError, ValueError):
+                continue
+            result[illust_id] = max(0.0, min(1.0, score))
+        return result
     
     async def score_candidates(
         self,
@@ -102,7 +167,7 @@ class AIScorer:
         recent_dislikes: list[str] = None
     ) -> dict[int, float]:
         """
-        对候选作品进行 AI 评分
+        对候选作品进行分批 AI 评分
         
         Args:
             candidates: 候选作品列表 (Illust)
@@ -121,58 +186,33 @@ class AIScorer:
             logger.debug(f"候选数量 {len(candidates)} 超过阈值 {self.max_candidates}，跳过 AI 评分")
             return {}
         
-        try:
-            # 构建 Prompt
-            top_tags = [t for t, _ in sorted(xp_profile.items(), key=lambda x: x[1], reverse=True)[:10]]
-            
-            # 构建候选列表描述
-            candidate_lines = []
-            for illust in candidates:
-                tags_str = ", ".join(illust.tags[:8])  # 只取前 8 个标签
-                candidate_lines.append(f"- ID: {illust.id}, Tags: [{tags_str}]")
-            
-            prompt = self.PROMPT_TEMPLATE.format(
-                top_tags=", ".join(top_tags),
-                recent_likes=", ".join(recent_likes[:5]) if recent_likes else "无",
-                recent_dislikes=", ".join(recent_dislikes[:5]) if recent_dislikes else "无",
-                candidates="\n".join(candidate_lines)
-            )
-            
-            # 调用 LLM
-            response = await self._client.chat.completions.create(
-                model=self.model,
-                messages=[{"role": "user", "content": prompt}],
-                temperature=0.3,
-                max_tokens=1000
-            )
-            
-            content = response.choices[0].message.content.strip()
-            
-            # 解析 JSON
-            # 尝试提取 JSON 数组
-            if "```" in content:
-                # 去除 markdown 代码块
-                content = content.split("```")[1]
-                if content.startswith("json"):
-                    content = content[4:]
-                content = content.strip()
-            
-            scores = json.loads(content)
-            
-            # 转换为字典
-            result = {}
-            for item in scores:
-                illust_id = item.get("id")
-                score = item.get("score", 0.5)
-                if illust_id:
-                    result[illust_id] = max(0.0, min(1.0, float(score)))
-            
-            logger.info(f"AI 评分完成: {len(result)}/{len(candidates)} 个作品")
-            return result
-            
-        except Exception as e:
-            logger.error(f"AI 评分失败: {e}")
-            return {}
+        top_tags = [t for t, _ in sorted(xp_profile.items(), key=lambda x: x[1], reverse=True)[:10]]
+        result: dict[int, float] = {}
+        step = max(1, int(self.batch_size or 20))
+
+        for start in range(0, len(candidates), step):
+            batch = candidates[start:start + step]
+            try:
+                candidate_lines = []
+                for illust in batch:
+                    tags_str = ", ".join(illust.tags[:8])
+                    candidate_lines.append(f"- ID: {illust.id}, Tags: [{tags_str}]")
+                
+                prompt = self.PROMPT_TEMPLATE.format(
+                    top_tags=", ".join(top_tags),
+                    recent_likes=", ".join(recent_likes[:5]) if recent_likes else "无",
+                    recent_dislikes=", ".join(recent_dislikes[:5]) if recent_dislikes else "无",
+                    candidates="\n".join(candidate_lines)
+                )
+                
+                content = await self._request_llm(prompt)
+                batch_scores = self._parse_scores(content)
+                result.update(batch_scores)
+            except Exception as e:
+                logger.error(f"AI 评分批次 ({start}:{start + len(batch)}) 失败: {e}")
+
+        logger.info(f"AI 评分完成: {len(result)}/{len(candidates)} 个作品")
+        return result
     
     def blend_scores(
         self,

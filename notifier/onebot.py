@@ -669,10 +669,13 @@ class OneBotNotifier(BaseNotifier):
                     
                     lines = ["📈 MAB 策略表现"]
                     strategy_names = {
-                        "xp_search": "XP搜索", 
-                        "search": "XP搜索(旧)", 
-                        "subscription": "订阅更新", 
-                        "ranking": "排行榜"
+                        "xp_search": "XP搜索",
+                        "search": "XP搜索(旧)",
+                        "subscription": "订阅更新",
+                        "ranking": "排行榜",
+                        "related": "关联推荐",
+                        "engagement_artists": "互动画师",
+                        "chain_related": "连锁推荐",
                     }
                     for strategy, data in stats.items():
                         name = strategy_names.get(strategy, strategy)

@@ -49,4 +49,5 @@ geckodriver.log
 .DS_Store
 
 test_*.py
+!tests/test_*.py
 x-algorithm-main/

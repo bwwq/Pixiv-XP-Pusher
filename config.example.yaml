@@ -17,9 +17,10 @@ pixiv:
 # 启用的功能策略
 strategies:
   - xp_search # 基于 XP 画像的每日搜索推荐
-  - related # 连锁反应 (点赞后推送关联作品)
+  - related # 关联作品发现 & 连锁反应 (点赞后推送关联作品)
   - ranking # 每日排行榜推送
   - subscription # 关注画师的更新推送
+  - engagement_artists # 基于互动画师的发现
 
 profiler:
   # AI 标签分析配置
@@ -156,14 +157,12 @@ fetcher:
     modes: ["day", "week", "month"]
     limit: 100
 
-  match_score:
-    min_threshold: 0.4
-    weight_in_sort: 0.5
+  # 注意: match_score 配置已统一收敛至 filter.match_score (仍向下兼容旧版 fetcher.match_score)
 
   # MAB 策略配额限制 (占比 0.0 - 1.0)
   mab_limits:
-    # 至少保留 20% 给每个策略，防止饿死
-    min_quota: 0.2
+    # 至少保留 10% 给每个策略，防止饿死且留出足够动态分配空间
+    min_quota: 0.1
     # 任何单一策略最多占用 60%
     max_quota: 0.6
 
@@ -255,3 +254,4 @@ web:
   enabled: false
   password: "YOUR_PASSWORD_HERE"
   port: 8000
+  proxy_verify_ssl: true # 图片代理是否校验 SSL 证书（自签代理可设为 false）
