@@ -27,7 +27,7 @@ async def _retry_on_flood(coro_func, max_retries=3):
     Retry a coroutine on Flood Control errors and network errors.
     coro_func should be a callable that returns a coroutine (not the coroutine itself).
     """
-    from telegram.error import RetryAfter, NetworkError, TimedOut
+    from telegram.error import RetryAfter, NetworkError, TimedOut, BadRequest
     
     # 网络错误关键词（httpx 错误）
     network_error_keywords = [
@@ -42,6 +42,17 @@ async def _retry_on_flood(coro_func, max_retries=3):
             wait_time = e.retry_after + 1  # Add 1 second buffer
             logger.info(f"Flood control: Sleeping for {wait_time}s to avoid conflict...")
             await asyncio.sleep(wait_time)
+        except BadRequest as e:
+            # BadRequest 继承自 TelegramError/NetworkError，属于确定性请求错误（如反代 URL 不可抓取），
+            # 绝不应走 3s/6s/9s 网络重试循环，直接抛给上层立即走本地转码/降级
+            if "Flood control exceeded" in str(e):
+                import re
+                match = re.search(r"Retry in (\d+)", str(e))
+                wait_time = int(match.group(1)) + 1 if match else 10
+                logger.info(f"Flood control: Sleeping for {wait_time}s to avoid conflict...")
+                await asyncio.sleep(wait_time)
+            else:
+                raise
         except (NetworkError, TimedOut) as e:
             # Telegram 库的网络错误
             wait_time = 3 * (attempt + 1)  # 递增等待：3s, 6s, 9s
@@ -1746,24 +1757,27 @@ class TelegramNotifier(BaseNotifier):
                     any_success = True
                     continue
 
-                # 2. 尝试反代 URL
+                # 2. 快速尝试反代 URL（仅尝试 1 次且短超时，不可用立即切换本地转码，避免浪费 20s+ 重试）
                 try:
-                    sent = await _retry_on_flood(lambda: self.bot.send_animation(
-                        chat_id=chat_id,
-                        animation=video_url,
-                        caption=caption,
-                        reply_markup=keyboard,
-                        parse_mode="HTML",
-                        message_thread_id=topic_id,
-                        read_timeout=60,
-                        write_timeout=60
-                    ))
+                    sent = await _retry_on_flood(
+                        lambda: self.bot.send_animation(
+                            chat_id=chat_id,
+                            animation=video_url,
+                            caption=caption,
+                            reply_markup=keyboard,
+                            parse_mode="HTML",
+                            message_thread_id=topic_id,
+                            read_timeout=15,
+                            write_timeout=15
+                        ),
+                        max_retries=1,
+                    )
                     if sent:
                         self._message_illust_map[sent.message_id] = illust.id
                         any_success = True
                         continue
                 except Exception:
-                    # 如果 URL 发送失败，进入转码流程
+                    # 如果 URL 发送失败，立即进入本地转码流程
                     pass
                 
                 # 3. 尝试本地转码 (仅当反代失败且尚未转码时)

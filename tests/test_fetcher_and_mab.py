@@ -274,6 +274,65 @@ class FetcherAndMabTests(unittest.IsolatedAsyncioTestCase):
             "(アークナイツ OR Arknights OR 明日方舟 OR アークナイツ_alt)",
         )
 
+    async def test_dynamic_threshold_uses_japanese_probe_and_surplus_quota_redistribution(self):
+        # 1. 动态阈值探测应使用真实高频日文原词（白タイツ），而非 Danbooru 英文键（white_tights）
+        await db.rebuild_tag_mapping_stats({("white_tights", "白タイツ"): 50})
+        probed_queries = []
+
+        class ProbeClient:
+            async def search_illusts(self, tags, **kwargs):
+                probed_queries.append(list(tags))
+                if tags == ["白タイツ"]:
+                    return [_make_illust(888, bm=10000)]
+                return []
+
+        fetcher = ContentFetcher(
+            client=ProbeClient(),
+            bookmark_threshold={"search": 1000, "subscription": 0},
+            dynamic_threshold_config={"min": 100, "rate": 0.05},
+        )
+        thresh = await fetcher._get_dynamic_threshold("white_tights", base=1000)
+        self.assertEqual(probed_queries, [["白タイツ"]])
+        self.assertEqual(thresh, 500)
+        self.assertEqual(await db.get_tag_popularity("white_tights"), 10000)
+
+        # 2. 稀缺策略（subscription / engagement_artists）未用完的配额应自动回补给弹性策略（xp_search / related）
+        recorded_limits = {}
+
+        async def fake_select(total_limit):
+            return {
+                "subscription": 60,
+                "engagement_artists": 60,
+                "xp_search": 50,
+                "related": 30,
+            }
+
+        async def fake_subs(limit=None):
+            return [_make_illust(i) for i in range(1, 6)]  # 仅返回 5/60，释放 55
+
+        async def fake_engaged(xp_tags, limit=30):
+            return []  # 返回 0/60，释放 60 -> 总余量 115
+
+        async def fake_discover(xp_tags, limit=50):
+            recorded_limits["xp_search"] = limit
+            return [_make_illust(1000 + i) for i in range(limit)]
+
+        async def fake_related(xp_tags, limit=50):
+            recorded_limits["related"] = limit
+            return [_make_illust(2000 + i) for i in range(limit)]
+
+        fetcher.select_strategies = fake_select
+        fetcher.check_subscriptions = fake_subs
+        fetcher.discover_from_engaged_artists = fake_engaged
+        fetcher.discover = fake_discover
+        fetcher.discover_related = fake_related
+
+        items = await fetcher.fetch_content([("white_tights", 4.0)], total_limit=200)
+        # 55 + 60 = 115 溢出：related 从 30 补到上限 45 (+15)，xp_search 从 50 补到 150 (+100)
+        self.assertEqual(recorded_limits["related"], 45)
+        self.assertEqual(recorded_limits["xp_search"], 150)
+        self.assertEqual(len(items), 5 + 45 + 150)
+
 
 if __name__ == "__main__":
     unittest.main()

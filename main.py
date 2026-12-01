@@ -663,12 +663,18 @@ async def main_task(config: dict, client: PixivClient, profiler: XPProfiler, not
                         await cache_illust(illust.id, illust.tags, illust.user_id, illust.user_name, source=illust.source)
                     
                     all_sent_ids = set()
-                    for notifier in notifiers:
+
+                    async def _dispatch_notifier(notifier):
                         try:
-                            sent_ids = await notifier.send(filtered)
-                            all_sent_ids.update(sent_ids)
+                            return await notifier.send(filtered)
                         except Exception as e:
                             logger.error(f"推送器 {type(notifier).__name__} 发送失败: {e}")
+                            return []
+
+                    dispatch_results = await asyncio.gather(*(_dispatch_notifier(n) for n in notifiers))
+                    for sent_ids in dispatch_results:
+                        if sent_ids:
+                            all_sent_ids.update(sent_ids)
                     
                     if all_sent_ids:
                         filtered_map = {ill.id: ill for ill in filtered}

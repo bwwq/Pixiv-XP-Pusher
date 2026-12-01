@@ -297,10 +297,10 @@ class ContentFilter:
                     ((t, float(w)) for t, w in xp_profile.items() if float(w) > 0),
                     key=lambda x: x[1],
                     reverse=True
-                )[:15]
+                )[:24]
                 if sorted_pos:
-                    # 稳定缓存键：包含 schema 版本、model、dimensions 与保留 1 位小数的 Top-15 权重
-                    hash_payload = f"v2|{self.embedder.model}|{self.embedder.dimensions}|" + "|".join(
+                    # 稳定缓存键：v3 多兴趣中心模式，包含 model、dimensions 与 Top-24 标签权重
+                    hash_payload = f"v3|clusters=4|{self.embedder.model}|{self.embedder.dimensions}|" + "|".join(
                         f"{t}:{round(w, 1)}" for t, w in sorted_pos
                     )
                     profile_hash = hashlib.md5(hash_payload.encode()).hexdigest()[:16]
@@ -308,19 +308,25 @@ class ContentFilter:
                     cached = await db.get_user_embedding(user_id, model=self.embedder.model)
                     if cached and cached[1] == profile_hash and cached[0]:
                         user_embedding = cached[0]
-                        logger.debug("使用缓存的用户 Embedding")
+                        logger.debug("使用缓存的多兴趣中心用户 Embedding")
                     else:
                         top_tags = [t for t, _ in sorted_pos]
                         top_weights = [w for _, w in sorted_pos]
-                        user_embedding = await self.embedder.embed_tags(top_tags, weights=top_weights)
+                        if hasattr(self.embedder, "embed_tag_clusters"):
+                            user_embedding = await self.embedder.embed_tag_clusters(
+                                top_tags, weights=top_weights, max_clusters=4
+                            )
+                        else:
+                            user_embedding = await self.embedder.embed_tags(top_tags, weights=top_weights)
                         if user_embedding:
                             await db.save_user_embedding(user_id, user_embedding, self.embedder.model, profile_hash)
-                            logger.info("已更新用户画像 Embedding")
+                            center_cnt = len(user_embedding) if isinstance(user_embedding[0], list) else 1
+                            logger.info(f"已更新用户画像 Embedding ({center_cnt} 个兴趣中心)")
                     
                     if user_embedding:
                         illust_ids = [ill.id for ill in unique_result]
                         raw_emb_cache = await db.get_illust_embeddings_batch(illust_ids, model=self.embedder.model)
-                        expected_dim = len(user_embedding)
+                        expected_dim = len(user_embedding[0]) if isinstance(user_embedding[0], list) else len(user_embedding)
                         illust_embeddings_cache = {
                             iid: vec for iid, vec in raw_emb_cache.items()
                             if vec and len(vec) == expected_dim
@@ -337,7 +343,7 @@ class ContentFilter:
                 try:
                     texts = [", ".join(ill.tags[:10]) for ill in missing_illusts]
                     embeddings = await self.embedder.embed_batch(texts)
-                    expected_dim = len(user_embedding)
+                    expected_dim = len(user_embedding[0]) if isinstance(user_embedding[0], list) else len(user_embedding)
                     to_save = []
                     for ill, emb in zip(missing_illusts, embeddings):
                         if emb and len(emb) == expected_dim:
@@ -362,13 +368,16 @@ class ContentFilter:
             else:
                 display_tag, raw_tag = 0.0, 0.0
 
-            # 融合语义分（若有）
+            # 融合语义分（若有，支持多兴趣中心最高相似度）
             display_match = display_tag
             raw_match = raw_tag
             if user_embedding and self.embedder:
                 illust_emb = illust_embeddings_cache.get(illust.id)
                 if illust_emb:
-                    similarity = self.embedder.cosine_similarity(user_embedding, illust_emb)
+                    if hasattr(self.embedder, "max_cosine_similarity"):
+                        similarity = self.embedder.max_cosine_similarity(user_embedding, illust_emb)
+                    else:
+                        similarity = self.embedder.cosine_similarity(user_embedding, illust_emb)
                     semantic_score = self.embedder.normalize_similarity(similarity)
                     sw = self.embedder.semantic_weight
                     display_match = max(0.0, min(1.0, (1.0 - sw) * display_tag + sw * semantic_score))
