@@ -865,6 +865,16 @@ async def daily_report_task(config: dict, notifiers: list, profiler=None):
                 )
         except Exception as e:
             logger.error(f"清理向量/批量映射缓存失败: {e}")
+
+        # 5.2 非平稳 MAB 滑动窗口衰减（防止陈旧历史固化策略配额）
+        try:
+            from database import decay_strategy_stats
+            decayed_cnt = await decay_strategy_stats(max_total=200, decay_factor=0.9)
+            if decayed_cnt > 0:
+                maintenance_summary.append(f"📉 MAB 滑动窗口衰减 {decayed_cnt} 个策略统计")
+                logger.info(f"已对 {decayed_cnt} 个策略执行 MAB 滑动窗口衰减")
+        except Exception as e:
+            logger.error(f"MAB 统计衰减失败: {e}")
     
     # ========== 6. 添加维护摘要到日报 ==========
     if maintenance_summary:

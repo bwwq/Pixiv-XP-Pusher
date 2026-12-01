@@ -1505,6 +1505,39 @@ async def get_all_strategy_stats() -> dict[str, dict]:
         return result
 
 
+async def decay_strategy_stats(max_total: int = 200, decay_factor: float = 0.9) -> int:
+    """
+    非平稳 MAB 滑动窗口衰减：当某策略累计样本超过 max_total 时按 decay_factor 温和缩放，
+    防止陈旧历史统计固化导致策略丧失自适应弹性。返回被衰减的策略数量。
+    """
+    if max_total <= 0 or not (0.0 < decay_factor < 1.0):
+        return 0
+    decayed = 0
+    async with connect_db() as db:
+        cursor = await db.execute(
+            "SELECT strategy, success_count, total_count FROM strategy_stats WHERE total_count > ?",
+            (max_total,),
+        )
+        rows = await cursor.fetchall()
+        for strategy, success, total in rows:
+            s = max(0, int(success or 0))
+            t = max(s, int(total or 0))
+            # 既做温和衰减，也将极端历史总量逐步压回窗口区间
+            target_total = max(max_total, int(round(t * decay_factor)))
+            if target_total >= t:
+                target_total = max(max_total, t - 1)
+            scale = target_total / t if t > 0 else 1.0
+            new_s = min(target_total, max(0, int(round(s * scale))))
+            await db.execute(
+                "UPDATE strategy_stats SET success_count = ?, total_count = ? WHERE strategy = ?",
+                (new_s, target_total, strategy),
+            )
+            decayed += 1
+        if decayed > 0:
+            await db.commit()
+    return decayed
+
+
 # ============ 每日维护辅助函数 ============
 async def sync_blocked_tags_to_xp() -> int:
     """将屏蔽的标签（含归一化形式）从 XP 画像和反馈增量表中移除，返回 xp_profile 移除数量"""
