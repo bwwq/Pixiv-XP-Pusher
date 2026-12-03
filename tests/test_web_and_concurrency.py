@@ -211,6 +211,30 @@ class WebAndConcurrencyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await db.get_tag_feedback_deltas())["white_hair"], 0.5)
         self.assertEqual(await db.get_strategy_stats("xp_search"), (1, 1))
 
+    async def test_daily_report_handles_scheduler_object_and_offline_reverse_onebot(self):
+        from apscheduler.schedulers.asyncio import AsyncIOScheduler
+
+        sent_texts = []
+
+        class OfflineReverseOneBot:
+            mode = "reverse"
+            is_connected = False
+
+            async def send_text(self, text, buttons=None):
+                raise AssertionError("离线反向 OneBot 应被快速跳过")
+
+        class FakeTelegram:
+            async def send_text(self, text, buttons=None):
+                sent_texts.append(text)
+
+        cfg = {
+            "scheduler": AsyncIOScheduler(),
+            "scheduler_config": {"history_retention_days": 365},
+        }
+        await main_mod.daily_report_task(cfg, [OfflineReverseOneBot(), FakeTelegram()], profiler=None)
+        self.assertEqual(len(sent_texts), 1)
+        self.assertIn("每日 XP 日报", sent_texts[0])
+
 
 if __name__ == "__main__":
     unittest.main()

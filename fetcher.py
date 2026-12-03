@@ -269,7 +269,9 @@ class ContentFetcher:
             self._get_dynamic_threshold(t2, base_threshold)
         )
         
-        threshold = int(min(t1_thresh, t2_thresh) * 0.3)  # 组合搜索降低阈值(0.3)，增加命中率
+        # 提高组合搜索质量门槛（0.6x 且在 base >= 100 时保底 100），减少低收藏杂图
+        floor_threshold = min(100, base_threshold)
+        threshold = max(floor_threshold, int(min(t1_thresh, t2_thresh) * 0.6))
         
         if final_q1 is None:
             raw_t1 = await db.get_best_search_tag(t1)
@@ -550,13 +552,14 @@ class ContentFetcher:
             if not progressed:
                 break
         
+        self._last_mab_scores = dict(scores)
         logger.info(f"MAB 分配: {final_quotas} (Scores: { {k: f'{v:.2f}' for k, v in scores.items()} })")
         return final_quotas
 
     async def discover_related(self, xp_tags: list[tuple[str, float]], limit: int = 50) -> list[Illust]:
         """
         策略D：基于关联作品 (Related Works) 的发现
-        1. 加权无放回选 1~2 个 Seed Tag（配额 >= 10 时选 2 个以提升多样性）
+        1. 按配额加权无放回选 1~4 个 Seed Tag，提升高配额时的多样性
         2. 优先从 xp_bookmarks 中选包含该 Seed Tag 的收藏作为种子，未命中回退 liked_ids / 最近收藏
         3. 调用 API 获取 Related Works，按 illust.id 去重并提前过滤已推送
         4. 使用统一 calculate_match_score (+ ai_tag_cache) 与批量画师分排序
@@ -568,7 +571,10 @@ class ContentFetcher:
         if not top_tags:
             return []
             
-        seed_count = 2 if (limit >= 10 and len(top_tags) >= 2) else 1
+        if limit < 10 or len(top_tags) < 2:
+            seed_count = 1
+        else:
+            seed_count = min(len(top_tags), 4, max(2, math.ceil(limit / 22)))
         seed_tags = self._weighted_sample(top_tags, k=seed_count)
         if not seed_tags:
             return []
@@ -795,9 +801,15 @@ class ContentFetcher:
 
         if surplus > 0 and elastic_quotas:
             if "xp_search" in elastic_quotas and "related" in elastic_quotas:
-                # 关联策略最多适度增补（上限 45 且不超过余量 1/3），其余主要回补给 XP 搜索
-                related_cap = max(elastic_quotas["related"], min(45, elastic_quotas["related"] + surplus // 3))
-                add_related = min(surplus, max(0, related_cap - elastic_quotas["related"]))
+                # 按当轮 MAB 分数（未记录时退回初始配额比例）按比例回补，让高转化策略真正吃到余量
+                last_scores = getattr(self, "_last_mab_scores", {}) or {}
+                w_rel = max(0.05, float(last_scores.get("related", elastic_quotas["related"])))
+                w_xp = max(0.05, float(last_scores.get("xp_search", elastic_quotas["xp_search"])))
+                rel_share = w_rel / (w_rel + w_xp)
+                # 允许高表现 related 最多承接到总配额的 55%（至少保留原配额），其余给 xp_search
+                related_cap = max(elastic_quotas["related"], int(round(total_limit * 0.55)))
+                desired_rel_add = int(round(surplus * rel_share))
+                add_related = min(surplus, max(0, related_cap - elastic_quotas["related"]), desired_rel_add)
                 add_xp = surplus - add_related
                 elastic_quotas["related"] += add_related
                 elastic_quotas["xp_search"] += add_xp

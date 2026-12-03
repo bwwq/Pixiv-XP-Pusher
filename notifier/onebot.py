@@ -183,8 +183,13 @@ class OneBotNotifier(BaseNotifier):
                 logger.warning("OneBot 反向 WebSocket 已断开，等待本地客户端重连")
         return ws
 
+    @property
+    def is_connected(self) -> bool:
+        """当前是否已建立可用的 WebSocket 连接"""
+        return bool(self._ws and not self._ws.closed)
+
     async def _wait_for_connection(self):
-        if self._ws and not self._ws.closed:
+        if self.is_connected:
             return
         try:
             await asyncio.wait_for(

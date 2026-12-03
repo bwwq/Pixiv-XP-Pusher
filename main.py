@@ -172,27 +172,40 @@ async def setup_notifiers(config: dict, client: PixivClient, profiler: XPProfile
                 message_prefix = f"🔗 连锁推荐 (源自: {source_title})"
                 
                 logger.info(f"🔗 连锁推送: {len(top_results)} 个关联作品")
+                any_pushed = False
+                first_msg_map: dict[int, int] = {}
                 for n in notifiers:
+                    if getattr(n, "mode", None) == "reverse" and hasattr(n, "is_connected") and not n.is_connected:
+                        logger.info(f"⏭️ {type(n).__name__} 反向客户端未连接，跳过连锁推送")
+                        continue
                     if hasattr(n, 'push_illusts'):
-                        sent_map = await n.push_illusts(
-                            top_results, 
-                            message_prefix=message_prefix,
-                            reply_to_message_id=parent_msg_id
-                        )
-                        
-                        for ill in top_results:
-                            msg_id = sent_map.get(ill.id)
-                            await db_mod.cache_illust(
-                                illust_id=ill.id,
-                                tags=ill.tags,
-                                user_id=ill.user_id,
-                                user_name=ill.user_name,
-                                source='chain_related',  # 独立来源，不污染主链路策略 D 'related'
-                                chain_depth=current_depth,
-                                chain_parent_id=seed_illust.id,
-                                chain_msg_id=msg_id
+                        try:
+                            sent_map = await n.push_illusts(
+                                top_results,
+                                message_prefix=message_prefix,
+                                reply_to_message_id=parent_msg_id
                             )
-                            await db_mod.mark_pushed(ill.id, 'chain_related')
+                            if sent_map:
+                                any_pushed = True
+                                for iid, mid in sent_map.items():
+                                    first_msg_map.setdefault(iid, mid)
+                        except Exception as notify_err:
+                            logger.error(f"连锁推送到 {type(n).__name__} 失败: {notify_err}")
+
+                if any_pushed:
+                    for ill in top_results:
+                        msg_id = first_msg_map.get(ill.id)
+                        await db_mod.cache_illust(
+                            illust_id=ill.id,
+                            tags=ill.tags,
+                            user_id=ill.user_id,
+                            user_name=ill.user_name,
+                            source='chain_related',  # 独立来源，不污染主链路策略 D 'related'
+                            chain_depth=current_depth,
+                            chain_parent_id=seed_illust.id,
+                            chain_msg_id=msg_id
+                        )
+                        await db_mod.mark_pushed(ill.id, 'chain_related')
             else:
                 logger.info("🔗 关联作品过滤后为空")
 
@@ -665,6 +678,9 @@ async def main_task(config: dict, client: PixivClient, profiler: XPProfiler, not
                     all_sent_ids = set()
 
                     async def _dispatch_notifier(notifier):
+                        if getattr(notifier, "mode", None) == "reverse" and hasattr(notifier, "is_connected") and not notifier.is_connected:
+                            logger.info(f"⏭️ {type(notifier).__name__} 反向客户端未连接，跳过本次推送")
+                            return []
                         try:
                             return await notifier.send(filtered)
                         except Exception as e:
@@ -832,7 +848,11 @@ async def daily_report_task(config: dict, notifiers: list, profiler=None):
                 maintenance_summary.append(f"⚠️ AI 清洗失败: {e}")
         
         # 4. 清理旧推送历史（默认保留 365 天防止老神图重复推送）
-        history_days = int(config.get("scheduler", {}).get("history_retention_days", 365))
+        sched_cfg_raw = config.get("scheduler_config")
+        if not isinstance(sched_cfg_raw, dict):
+            maybe_sched = config.get("scheduler")
+            sched_cfg_raw = maybe_sched if isinstance(maybe_sched, dict) else {}
+        history_days = int(sched_cfg_raw.get("history_retention_days", 365))
         try:
             from database import cleanup_old_sent_history
             old_removed = await cleanup_old_sent_history(days=history_days)
@@ -888,6 +908,8 @@ async def daily_report_task(config: dict, notifiers: list, profiler=None):
     # ========== 7. 发送日报 (带重试) ==========
     async def _send_report():
         for n in (notifiers or []):
+            if getattr(n, "mode", None) == "reverse" and hasattr(n, "is_connected") and not n.is_connected:
+                continue
             if hasattr(n, 'send_text'):
                 await n.send_text(report_msg)
                 return True
@@ -916,14 +938,16 @@ async def run_scheduler(config: dict, run_immediately: bool = False):
         asyncio.create_task(main_task(config, main_client, profiler, notifiers, sync_client))
 
     scheduler = AsyncIOScheduler()
-    scheduler_cfg = config.get("scheduler", {})
+    raw_sched = config.get("scheduler", {})
+    scheduler_cfg = dict(raw_sched) if isinstance(raw_sched, dict) else {}
     coalesce = scheduler_cfg.get("coalesce", True)
     
     from database import get_state
     db_cron = await get_state("schedule_cron")
-    config_cron = config.get("scheduler", {}).get("cron", "0 20 * * *")
+    config_cron = scheduler_cfg.get("cron", "0 20 * * *")
     
     schedule_str = db_cron if db_cron else config_cron
+    config['scheduler_config'] = scheduler_cfg
     config['scheduler'] = scheduler
     
     cron_list = parse_cron_expressions(schedule_str)
