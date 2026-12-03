@@ -229,11 +229,21 @@ class WebAndConcurrencyTests(unittest.IsolatedAsyncioTestCase):
 
         cfg = {
             "scheduler": AsyncIOScheduler(),
-            "scheduler_config": {"history_retention_days": 365},
+            "scheduler_config": {"cron": "0 3,21 * * *", "history_retention_days": 365},
         }
+        self.assertEqual(main_mod._get_scheduler_config(cfg).get("cron"), "0 3,21 * * *")
         await main_mod.daily_report_task(cfg, [OfflineReverseOneBot(), FakeTelegram()], profiler=None)
         self.assertEqual(len(sent_texts), 1)
         self.assertIn("每日 XP 日报", sent_texts[0])
+
+        # _safe_send_text 隔离异常：第一个渠道抛错不影响第二个渠道
+        class FailingNotifier:
+            async def send_text(self, text, buttons=None):
+                raise RuntimeError("boom")
+
+        ok = await main_mod._safe_send_text([OfflineReverseOneBot(), FailingNotifier(), FakeTelegram()], "ping")
+        self.assertTrue(ok)
+        self.assertEqual(len(sent_texts), 2)
 
 
 if __name__ == "__main__":

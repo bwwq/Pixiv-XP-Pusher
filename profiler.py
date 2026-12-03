@@ -616,7 +616,7 @@ class XPProfiler:
             sync_key = get_sync_key(is_private)
             saved_cursor = await db.get_state(cursor_key)
             segment_completed = (await db.get_state(sync_key) == "true") or (
-                legacy_sync_completed and not saved_cursor
+                not is_private and legacy_sync_completed
             )
             
             if segment_completed:

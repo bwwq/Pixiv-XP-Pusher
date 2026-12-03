@@ -96,6 +96,45 @@ async def retry_async(coro_func, *args, max_retries: int = 3, delay: float = 5.0
 # 全局运行锁，防止任务并发
 _task_lock = asyncio.Lock()
 
+
+def _get_scheduler_config(config: dict) -> dict:
+    """安全获取 scheduler 配置字典（兼容 run_scheduler 将 config['scheduler'] 替换为 AsyncIOScheduler 的场景）"""
+    sched_cfg = config.get("scheduler_config")
+    if isinstance(sched_cfg, dict):
+        return sched_cfg
+    maybe_sched = config.get("scheduler")
+    return maybe_sched if isinstance(maybe_sched, dict) else {}
+
+
+def _is_reverse_onebot_offline(notifier) -> bool:
+    """判断反向模式 OneBotNotifier 当前是否未连接客户端"""
+    return (
+        getattr(notifier, "mode", None) == "reverse"
+        and hasattr(notifier, "is_connected")
+        and not notifier.is_connected
+    )
+
+
+async def _safe_send_text(notifiers, msg: str, buttons=None, first_only: bool = False) -> bool:
+    """安全发送文本通知：跳过离线反向 OneBot，隔离单渠道异常"""
+    any_sent = False
+    for n in (notifiers or []):
+        if _is_reverse_onebot_offline(n):
+            continue
+        if not hasattr(n, "send_text"):
+            continue
+        try:
+            if buttons is not None:
+                await n.send_text(msg, buttons)
+            else:
+                await n.send_text(msg)
+            any_sent = True
+            if first_only:
+                break
+        except Exception as e:
+            logger.error(f"向 {type(n).__name__} 发送文本消息失败: {e}")
+    return any_sent
+
 async def setup_notifiers(config: dict, client: PixivClient, profiler: XPProfiler, sync_client: PixivClient = None):
     """创建并配置推送器（支持多推送渠道）"""
     if sync_client is None:
@@ -277,9 +316,7 @@ async def setup_notifiers(config: dict, client: PixivClient, profiler: XPProfile
         suggested_block_tag = fb_result.get("suggested_block_tag")
         if suggested_block_tag:
             msg = f"🚫 Tag `{suggested_block_tag}` 累计不喜欢已达阈值。\n是否屏蔽？\n发送 `/block {suggested_block_tag}` 确认屏蔽。"
-            for n in notifiers:
-                if hasattr(n, 'send_text'):
-                    await n.send_text(msg)
+            await _safe_send_text(notifiers, msg)
         
         # 如果是"喜欢"，同步添加到 Pixiv 收藏并触发连锁反应
         if normalized_action == "like":
@@ -346,10 +383,7 @@ async def setup_notifiers(config: dict, client: PixivClient, profiler: XPProfile
                 await update_ai_error_status(error_id, "resolved")
                 
                 msg = f"✅ 修复成功！\n已验证 AI 配置可用。\n({len(tags)} 个标签已正确处理)"
-                for n in notifiers:
-                    if hasattr(n, 'send_text'):
-                        await n.send_text(msg)
-                        break
+                await _safe_send_text(notifiers, msg, first_only=True)
                 
             except Exception as e:
                 logger.error(f"重试失败: {e}")
@@ -361,12 +395,9 @@ async def setup_notifiers(config: dict, client: PixivClient, profiler: XPProfile
         elif action == "show_schedule":
             from database import get_state
             db_cron = await get_state("schedule_cron")
-            current_cron = db_cron or config.get("scheduler", {}).get("cron", "0 20 * * *")
+            current_cron = db_cron or _get_scheduler_config(config).get("cron", "0 20 * * *")
             msg = f"⏰ 当前定时计划: `{current_cron}`\n使用 `/schedule <时间>` 修改。"
-            for n in notifiers:
-                if hasattr(n, 'send_text'):
-                    await n.send_text(msg)
-                    break
+            await _safe_send_text(notifiers, msg, first_only=True)
              
         elif action == "update_schedule":
             schedule_str = str(data)
@@ -375,9 +406,8 @@ async def setup_notifiers(config: dict, client: PixivClient, profiler: XPProfile
                 from database import set_state
                 await set_state("schedule_cron", schedule_str)
                 
-                if 'scheduler' in config:
-                    sched = config['scheduler']
-                    
+                sched = config.get('scheduler')
+                if sched is not None and hasattr(sched, 'get_jobs'):
                     for job in sched.get_jobs():
                         if job.id.startswith('push_job'):
                             sched.remove_job(job.id)
@@ -722,13 +752,7 @@ async def main_task(config: dict, client: PixivClient, profiler: XPProfiler, not
                         msg = f"⚠️ 警告：本次任务有 {err_count} 批 Tag AI 优化失败。\n已自动记录并降级处理。"
                         buttons = [("🔄 重试修复", f"retry_ai:{err_id}")]
                         logger.warning(f"AI 优化失败 {err_count} 次，发送警告")
-                        
-                        for notifier in notifiers:
-                            if hasattr(notifier, 'send_text'):
-                                try:
-                                    await notifier.send_text(msg, buttons)
-                                except Exception:
-                                    pass
+                        await _safe_send_text(notifiers, msg, buttons=buttons)
                 except Exception as e:
                     logger.error(f"推送过程出错: {e}")
             elif not filtered:
@@ -848,11 +872,7 @@ async def daily_report_task(config: dict, notifiers: list, profiler=None):
                 maintenance_summary.append(f"⚠️ AI 清洗失败: {e}")
         
         # 4. 清理旧推送历史（默认保留 365 天防止老神图重复推送）
-        sched_cfg_raw = config.get("scheduler_config")
-        if not isinstance(sched_cfg_raw, dict):
-            maybe_sched = config.get("scheduler")
-            sched_cfg_raw = maybe_sched if isinstance(maybe_sched, dict) else {}
-        history_days = int(sched_cfg_raw.get("history_retention_days", 365))
+        history_days = int(_get_scheduler_config(config).get("history_retention_days", 365))
         try:
             from database import cleanup_old_sent_history
             old_removed = await cleanup_old_sent_history(days=history_days)
@@ -907,13 +927,10 @@ async def daily_report_task(config: dict, notifiers: list, profiler=None):
     
     # ========== 7. 发送日报 (带重试) ==========
     async def _send_report():
-        for n in (notifiers or []):
-            if getattr(n, "mode", None) == "reverse" and hasattr(n, "is_connected") and not n.is_connected:
-                continue
-            if hasattr(n, 'send_text'):
-                await n.send_text(report_msg)
-                return True
-        return False
+        sent = await _safe_send_text(notifiers, report_msg)
+        if not sent:
+            raise RuntimeError("没有可用推送渠道成功发送日报")
+        return True
     
     result = await retry_async(_send_report, max_retries=5, delay=30.0, backoff=2.0)
     if not result:
