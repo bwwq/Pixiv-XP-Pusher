@@ -707,8 +707,9 @@ class OneBotNotifier(BaseNotifier):
                 
                 tag = " ".join(args).strip()
                 try:
-                    from database import block_tag
+                    from database import block_tag, sync_blocked_tags_to_xp
                     await block_tag(tag)
+                    await sync_blocked_tags_to_xp()
                     await self._send_message(f"✅ 已屏蔽标签: {tag}", "private", sender_id)
                 except Exception as e:
                     await self._send_message(f"❌ 屏蔽失败: {e}", "private", sender_id)

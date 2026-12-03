@@ -2,6 +2,7 @@
 Telegram 推送实现
 """
 import asyncio
+import html
 import logging
 from io import BytesIO
 from typing import Callable, Optional
@@ -20,6 +21,14 @@ except ImportError:
     HAS_PILLOW = False
 
 logger = logging.getLogger(__name__)
+
+
+def _escape_md(text: str) -> str:
+    """转义 Telegram legacy Markdown 特殊字符，防止含 _ * ` [ ] 的画师名/策略名触发 Can't parse entities"""
+    s = str(text or "")
+    for ch in ("\\", "_", "*", "`", "[", "]"):
+        s = s.replace(ch, f"\\{ch}")
+    return s
 
 
 async def _retry_on_flood(coro_func, max_retries=3):
@@ -315,10 +324,22 @@ class TelegramNotifier(BaseNotifier):
         # 统计
         elif action == "stats":
             stats = await db.get_all_strategy_stats()
+            strategy_names = {
+                "xp_search": "XP搜索",
+                "search": "XP搜索(旧)",
+                "subscription": "订阅更新",
+                "ranking": "排行榜",
+                "related": "关联推荐",
+                "engagement_artists": "互动画师",
+                "chain_related": "连锁推荐",
+            }
             lines = ["📊 *策略表现*\n"]
             for strategy, data in stats.items():
+                name = _escape_md(strategy_names.get(strategy, strategy))
                 rate = f"{data['rate']:.1%}" if data['total'] > 0 else "N/A"
-                lines.append(f"• {strategy}: {data['success']}/{data['total']} ({rate})")
+                lines.append(f"• {name}: {data['success']}/{data['total']} ({rate})")
+            if not stats:
+                lines.append("_暂无策略统计数据_")
             
             keyboard = InlineKeyboardMarkup([[
                 InlineKeyboardButton("⬅️ 返回", callback_data="menu:main")
@@ -384,7 +405,7 @@ class TelegramNotifier(BaseNotifier):
                 if blocked_artists:
                     lines.append("\n🎨 画师:")
                     for artist_id, name in blocked_artists[:10]:
-                        lines.append(f"  • {name} (`{artist_id}`)")
+                        lines.append(f"  • {_escape_md(name or '未知画师')} (`{artist_id}`)")
                 if not blocked_tags and not blocked_artists:
                     lines.append("_暂无屏蔽_")
                 
@@ -764,6 +785,8 @@ class TelegramNotifier(BaseNotifier):
             if self.allowed_users and user_id not in self.allowed_users:
                 return
             
+            if not message.text:
+                return
             text = message.text.strip()
             
             # ===== 处理等待输入 =====
@@ -773,8 +796,9 @@ class TelegramNotifier(BaseNotifier):
                 
                 try:
                     if input_type == "block_tag":
-                        from database import block_tag
+                        from database import block_tag, sync_blocked_tags_to_xp
                         await block_tag(text)
+                        await sync_blocked_tags_to_xp()
                         await message.reply_text(f"✅ 已屏蔽标签: `{text}`", parse_mode="Markdown")
                         
                     elif input_type == "block_artist":
@@ -994,8 +1018,9 @@ class TelegramNotifier(BaseNotifier):
             tag = " ".join(args).strip()
             
             try:
-                from database import block_tag
+                from database import block_tag, sync_blocked_tags_to_xp
                 await block_tag(tag)
+                await sync_blocked_tags_to_xp()
                 await update.message.reply_text(f"✅ 已屏蔽标签: `{tag}`", parse_mode="Markdown")
             except Exception as e:
                 await update.message.reply_text(f"❌ 屏蔽失败: {e}")
@@ -1122,7 +1147,7 @@ class TelegramNotifier(BaseNotifier):
                 if blocked:
                     lines = ["🚫 *当前屏蔽的画师:*"]
                     for artist_id, name in blocked:
-                        lines.append(f"  • `{artist_id}` ({name})")
+                        lines.append(f"  • `{artist_id}` ({_escape_md(name or '未知画师')})")
                     await update.message.reply_text("\n".join(lines), parse_mode="Markdown")
                 else:
                     await update.message.reply_text("🚫 屏蔽列表为空\n用法: `/block_artist <画师ID>`", parse_mode="Markdown")
@@ -1134,7 +1159,8 @@ class TelegramNotifier(BaseNotifier):
                 
                 from database import block_artist
                 await block_artist(artist_id, artist_name)
-                await update.message.reply_text(f"✅ 已屏蔽画师: `{artist_id}`" + (f" ({artist_name})" if artist_name else ""), parse_mode="Markdown")
+                suffix = f" ({_escape_md(artist_name)})" if artist_name else ""
+                await update.message.reply_text(f"✅ 已屏蔽画师: `{artist_id}`{suffix}", parse_mode="Markdown")
             except ValueError:
                 await update.message.reply_text("❌ 画师 ID 必须是数字")
             except Exception as e:
@@ -1549,7 +1575,12 @@ class TelegramNotifier(BaseNotifier):
         success = True
         for chat_id in self.chat_ids:
             try:
-                await self.bot.send_message(chat_id, text, reply_markup=markup)
+                await _retry_on_flood(lambda cid=chat_id: self.bot.send_message(
+                    cid,
+                    text,
+                    reply_markup=markup,
+                    message_thread_id=self.thread_id,
+                ))
             except Exception as e:
                 logger.error(f"Telegram 发送文本到 {chat_id} 失败: {e}")
                 success = False
@@ -1579,10 +1610,10 @@ class TelegramNotifier(BaseNotifier):
         
         for illust in illusts:
             try:
-                # 构建 caption
+                # 构建 caption（前缀做 HTML 转义，防止原标题含 < > & 破坏 HTML 实体解析）
                 caption = self.format_message(illust)
                 if message_prefix:
-                    caption = f"{message_prefix}\n\n{caption}"
+                    caption = f"{html.escape(message_prefix)}\n\n{caption}"
                 
                 keyboard = self._build_keyboard(illust.id)
                 topic_id = self._resolve_topic_id(illust)
@@ -1710,7 +1741,7 @@ class TelegramNotifier(BaseNotifier):
                         caption=caption,
                         reply_markup=keyboard,
                         parse_mode="HTML",
-                        message_thread_id=self.thread_id,
+                        message_thread_id=topic_id,
                         read_timeout=60,
                         write_timeout=60
                     ))
@@ -1827,9 +1858,9 @@ class TelegramNotifier(BaseNotifier):
                 # 降级尝试发送封面
                 try:
                    fallback_cap = caption + f"\n(⚠️ 动图发送失败，<a href='{video_url}'>点击观看</a>)"
-                   await self._send_photo(illust, fallback_cap, keyboard)
+                   await self._send_photo(illust, fallback_cap, keyboard, topic_id)
                    any_success = True
-                except:
+                except Exception:
                    pass
         return any_success
     
@@ -1846,7 +1877,9 @@ class TelegramNotifier(BaseNotifier):
                     image_data = await self.client.download_image(url)
                     if image_data:
                         image_data = self._compress_image(image_data)
-                    photo = BytesIO(image_data)
+                        photo = BytesIO(image_data)
+                    else:
+                        photo = get_pixiv_cat_url(illust.id, i)
                 else:
                     photo = get_pixiv_cat_url(illust.id, i)
                 
@@ -1861,10 +1894,10 @@ class TelegramNotifier(BaseNotifier):
         if media:
             for chat_id in self.chat_ids:
                 try:
-                    await _retry_on_flood(lambda: self.bot.send_media_group(
-                        chat_id=chat_id,
+                    await _retry_on_flood(lambda cid=chat_id: self.bot.send_media_group(
+                        chat_id=cid,
                         media=media,
-                        message_thread_id=self.thread_id,
+                        message_thread_id=topic_id,
                         read_timeout=120,
                         write_timeout=120,
                         connect_timeout=60
@@ -1873,11 +1906,11 @@ class TelegramNotifier(BaseNotifier):
                     
                     # MediaGroup不支持按钮，单独发送 (允许失败)
                     try:
-                        await _retry_on_flood(lambda: self.bot.send_message(
-                            chat_id=chat_id,
+                        await _retry_on_flood(lambda cid=chat_id: self.bot.send_message(
+                            chat_id=cid,
                             text=f"作品 #{illust.id} 的操作：",
                             reply_markup=keyboard,
-                            message_thread_id=self.thread_id
+                            message_thread_id=topic_id
                         ))
                     except Exception as e:
                         logger.warning(f"发送操作按钮到 {chat_id} 失败: {e}")
@@ -1887,8 +1920,10 @@ class TelegramNotifier(BaseNotifier):
         return any_success
     
     def format_message(self, illust: Illust) -> str:
-        """格式化消息"""
-        tags = " ".join(f"#{t}" for t in illust.tags[:5])
+        """格式化消息（对动态标题/画师名/标签做 HTML 转义，防止 < > & 破坏 Telegram HTML 解析）"""
+        tags = " ".join(f"#{html.escape(str(t))}" for t in illust.tags[:5])
+        safe_title = html.escape(str(illust.title or ""))
+        safe_user = html.escape(str(illust.user_name or ""))
         r18_mark = "🔞 " if illust.is_r18 else ""
         ugoira_mark = "🎞️ " if getattr(illust, 'type', 'illust') == 'ugoira' else ""
         
@@ -1897,8 +1932,8 @@ class TelegramNotifier(BaseNotifier):
         match_line = f"🎯 匹配度: {match_score*100:.0f}%\n" if match_score is not None else ""
         
         return (
-            f"{r18_mark}{ugoira_mark}🎨 <b>{illust.title}</b>\n"
-            f"👤 {illust.user_name} (ID: {illust.user_id})\n"
+            f"{r18_mark}{ugoira_mark}🎨 <b>{safe_title}</b>\n"
+            f"👤 {safe_user} (ID: {illust.user_id})\n"
             f"❤️ {illust.bookmark_count} | 👀 {illust.view_count}\n"
             f"{match_line}"
             f"🏷️ {tags}\n"
