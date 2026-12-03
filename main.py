@@ -1,6 +1,8 @@
 
 import argparse
 import asyncio
+import html
+import inspect
 import logging
 import os
 import sys
@@ -115,8 +117,26 @@ def _is_reverse_onebot_offline(notifier) -> bool:
     )
 
 
-async def _safe_send_text(notifiers, msg: str, buttons=None, first_only: bool = False) -> bool:
-    """安全发送文本通知：跳过离线反向 OneBot，隔离单渠道异常"""
+def _supports_kwarg(func, kwarg_name: str) -> bool:
+    """检查可调用对象是否支持指定关键字参数"""
+    try:
+        sig = inspect.signature(func)
+        if kwarg_name in sig.parameters:
+            return True
+        return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+    except (ValueError, TypeError):
+        return False
+
+
+async def _safe_send_text(
+    notifiers,
+    msg: str,
+    buttons=None,
+    first_only: bool = False,
+    html_msg: str | None = None,
+    buttons_builder=None,
+) -> bool:
+    """安全发送文本通知：跳过离线反向 OneBot，按渠道能力自动选择 HTML/纯文本，隔离单渠道异常"""
     any_sent = False
     for n in (notifiers or []):
         if _is_reverse_onebot_offline(n):
@@ -124,10 +144,16 @@ async def _safe_send_text(notifiers, msg: str, buttons=None, first_only: bool = 
         if not hasattr(n, "send_text"):
             continue
         try:
-            if buttons is not None:
-                await n.send_text(msg, buttons)
+            use_html = html_msg is not None and _supports_kwarg(n.send_text, "parse_mode")
+            text_to_send = html_msg if use_html else msg
+            resolved_buttons = buttons_builder(n) if buttons_builder is not None else buttons
+
+            if use_html:
+                await n.send_text(text_to_send, buttons=resolved_buttons, parse_mode="HTML")
+            elif resolved_buttons is not None:
+                await n.send_text(text_to_send, resolved_buttons)
             else:
-                await n.send_text(msg)
+                await n.send_text(text_to_send)
             any_sent = True
             if first_only:
                 break
@@ -315,8 +341,21 @@ async def setup_notifiers(config: dict, client: PixivClient, profiler: XPProfile
 
         suggested_block_tag = fb_result.get("suggested_block_tag")
         if suggested_block_tag:
-            msg = f"🚫 Tag `{suggested_block_tag}` 累计不喜欢已达阈值。\n是否屏蔽？\n发送 `/block {suggested_block_tag}` 确认屏蔽。"
-            await _safe_send_text(notifiers, msg)
+            plain_msg = (
+                f"🚫 标签 #{suggested_block_tag} 累计不喜欢已达阈值，是否屏蔽？\n"
+                f"发送 /block {suggested_block_tag} 确认屏蔽。"
+            )
+            html_msg = (
+                f"🚫 标签 <code>{html.escape(str(suggested_block_tag))}</code> 累计不喜欢已达阈值，是否加入屏蔽列表？"
+            )
+            await _safe_send_text(
+                notifiers,
+                plain_msg,
+                html_msg=html_msg,
+                buttons_builder=lambda n, tag=suggested_block_tag: (
+                    n.build_block_tag_buttons(tag) if hasattr(n, "build_block_tag_buttons") else None
+                ),
+            )
         
         # 如果是"喜欢"，同步添加到 Pixiv 收藏并触发连锁反应
         if normalized_action == "like":
@@ -396,8 +435,12 @@ async def setup_notifiers(config: dict, client: PixivClient, profiler: XPProfile
             from database import get_state
             db_cron = await get_state("schedule_cron")
             current_cron = db_cron or _get_scheduler_config(config).get("cron", "0 20 * * *")
-            msg = f"⏰ 当前定时计划: `{current_cron}`\n使用 `/schedule <时间>` 修改。"
-            await _safe_send_text(notifiers, msg, first_only=True)
+            plain_msg = f"⏰ 当前定时计划: {current_cron}\n使用 /schedule <时间> 修改。"
+            html_msg = (
+                f"⏰ 当前定时计划: <code>{html.escape(str(current_cron))}</code>\n"
+                f"使用 <code>/schedule &lt;时间&gt;</code> 修改。"
+            )
+            await _safe_send_text(notifiers, plain_msg, html_msg=html_msg, first_only=True)
              
         elif action == "update_schedule":
             schedule_str = str(data)
@@ -802,7 +845,8 @@ async def daily_report_task(config: dict, notifiers: list, profiler=None):
     logger.info("📊 开始执行每日维护任务...")
     
     maintenance_summary = []
-    lines = ["📊 **每日 XP 日报**\n"]
+    plain_lines = ["📊 每日 XP 日报\n"]
+    html_lines = ["📊 <b>每日 XP 日报</b>\n"]
     
     # ========== 1. 生成日报 (Top Tags + MAB Stats) ==========
     try:
@@ -812,13 +856,17 @@ async def daily_report_task(config: dict, notifiers: list, profiler=None):
         stats = await get_all_strategy_stats()
         
         if top_tags:
-            lines.append("🎯 **Top 10 XP 标签**")
+            plain_lines.append("🎯 Top 10 XP 标签")
+            html_lines.append("🎯 <b>Top 10 XP 标签</b>")
             for i, (tag, weight) in enumerate(top_tags[:10], 1):
-                lines.append(f"  {i}. `{tag}` ({weight:.1f})")
-            lines.append("")
+                plain_lines.append(f"  {i}. {tag} ({weight:.1f})")
+                html_lines.append(f"  {i}. <code>{html.escape(str(tag))}</code> ({weight:.1f})")
+            plain_lines.append("")
+            html_lines.append("")
         
         if stats:
-            lines.append("📈 **MAB 策略表现**")
+            plain_lines.append("📈 MAB 策略表现")
+            html_lines.append("📈 <b>MAB 策略表现</b>")
             strategy_names = {
                 "search": "XP搜索",
                 "xp_search": "XP搜索",
@@ -831,7 +879,10 @@ async def daily_report_task(config: dict, notifiers: list, profiler=None):
             for strategy, data in stats.items():
                 name = strategy_names.get(strategy, strategy)
                 rate_pct = data["rate"] * 100
-                lines.append(f"  • {name}: {data['success']}/{data['total']} ({rate_pct:.1f}%)")
+                plain_lines.append(f"  • {name}: {data['success']}/{data['total']} ({rate_pct:.1f}%)")
+                html_lines.append(
+                    f"  • <b>{html.escape(str(name))}</b>: {data['success']}/{data['total']} ({rate_pct:.1f}%)"
+                )
     except Exception as e:
         logger.error(f"生成日报统计失败: {e}")
         maintenance_summary.append(f"⚠️ 日报统计失败: {e}")
@@ -918,16 +969,20 @@ async def daily_report_task(config: dict, notifiers: list, profiler=None):
     
     # ========== 6. 添加维护摘要到日报 ==========
     if maintenance_summary:
-        lines.append("")
-        lines.append("🛠️ **维护记录**")
+        plain_lines.append("")
+        plain_lines.append("🛠️ 维护记录")
+        html_lines.append("")
+        html_lines.append("🛠️ <b>维护记录</b>")
         for item in maintenance_summary:
-            lines.append(f"  {item}")
+            plain_lines.append(f"  {item}")
+            html_lines.append(f"  {html.escape(str(item))}")
     
-    report_msg = "\n".join(lines)
+    report_plain = "\n".join(plain_lines)
+    report_html = "\n".join(html_lines)
     
     # ========== 7. 发送日报 (带重试) ==========
     async def _send_report():
-        sent = await _safe_send_text(notifiers, report_msg)
+        sent = await _safe_send_text(notifiers, report_plain, html_msg=report_html)
         if not sent:
             raise RuntimeError("没有可用推送渠道成功发送日报")
         return True

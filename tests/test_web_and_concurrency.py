@@ -278,6 +278,190 @@ class WebAndConcurrencyTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("XP搜索", rendered)
         self.assertIn("互动画师", rendered)
 
+    async def test_telegram_ux_one_click_block_tag_and_dismiss(self):
+        from types import SimpleNamespace
+        from notifier.telegram import TelegramNotifier
+
+        tg = TelegramNotifier(bot_token="123:ABC", chat_ids=[-1001])
+
+        # 1. 短标签与超长多字节 CJK 标签均须严格满足 Telegram 64 字节 callback_data 限制
+        short_btns = tg.build_block_tag_buttons("guro")
+        long_tag = "超长测试中文标签名称用于验证六十四字节回调上限不会被触发报错"
+        long_btns = tg.build_block_tag_buttons(long_tag)
+        self.assertEqual(len(short_btns), 1)
+        self.assertEqual(len(short_btns[0]), 2)
+        for row in short_btns + long_btns:
+            for _label, cb_data in row:
+                self.assertLessEqual(len(cb_data.encode("utf-8")), 64)
+        self.assertEqual(short_btns[0][0][1], "cbt:guro")
+        self.assertTrue(long_btns[0][0][1].startswith("cbt:#"))
+
+        class MockQuery:
+            def __init__(self, data, uid=1001):
+                self.data = data
+                self.from_user = SimpleNamespace(id=uid)
+                self.message = SimpleNamespace(chat_id=-1001, message_id=99, reply_text=self._reply_text)
+                self.answers = []
+                self.edited_texts = []
+                self.edited_markups = []
+                self.replies = []
+
+            async def answer(self, text=None, show_alert=False):
+                self.answers.append((text, show_alert))
+
+            async def edit_message_text(self, text, reply_markup=None, parse_mode=None):
+                self.edited_texts.append((text, reply_markup, parse_mode))
+
+            async def edit_message_reply_markup(self, reply_markup=None):
+                self.edited_markups.append(reply_markup)
+
+            async def _reply_text(self, text, **kwargs):
+                self.replies.append(text)
+
+        # 2. 点击「一键屏蔽」：写 blocked_tags + 立刻清 XP 画像/反馈增量 + 原地变为撤销按钮
+        await db.update_xp_profile({long_tag: 5.0, "keep_tag": 8.0})
+        await db.adjust_tag_feedback_delta(long_tag, 1.5)
+        q_block = MockQuery(long_btns[0][0][1])
+        await tg._handle_callback_query(q_block)
+
+        self.assertTrue(await db.is_tag_blocked(long_tag))
+        self.assertNotIn(long_tag, await db.get_xp_profile())
+        self.assertNotIn(long_tag, await db.get_tag_feedback_deltas())
+        self.assertEqual(len(q_block.answers), 1)
+        self.assertIn("已屏蔽", q_block.answers[0][0])
+        self.assertEqual(len(q_block.edited_texts), 1)
+        undo_cb = q_block.edited_texts[0][1].inline_keyboard[0][0].callback_data
+        self.assertTrue(undo_cb.startswith("ubt:"))
+
+        # 3. 点击「撤销屏蔽」：恢复未屏蔽状态
+        q_undo = MockQuery(undo_cb)
+        await tg._handle_callback_query(q_undo)
+        self.assertFalse(await db.is_tag_blocked(long_tag))
+        self.assertIn("已取消屏蔽", q_undo.answers[0][0])
+
+        # 4. 点击「暂不屏蔽」：重置 tag_blacklist.dislike_count 为 0，且移除按钮
+        for _ in range(3):
+            await db.increment_tag_dislike("furry")
+        self.assertIn("furry", await db.get_all_blocked_tags(dislike_threshold=3))
+        q_dismiss = MockQuery("dbt:furry")
+        await tg._handle_callback_query(q_dismiss)
+        self.assertNotIn("furry", await db.get_all_blocked_tags(dislike_threshold=3))
+        self.assertIsNone(q_dismiss.edited_texts[0][1])
+
+    async def test_telegram_ux_zero_spam_feedback_artist_block_and_menus(self):
+        from types import SimpleNamespace
+        from notifier.telegram import TelegramNotifier
+
+        feedback_calls = []
+
+        async def fake_on_feedback(illust_id, action):
+            feedback_calls.append((illust_id, action))
+            await db.record_feedback(illust_id, action)
+
+        tg = TelegramNotifier(bot_token="123:ABC", chat_ids=[-1001], on_feedback=fake_on_feedback)
+
+        # 1. format_message 显示匹配度与来源
+        ill = _make_illust(808, user_id=777, tags=["white_hair"])
+        ill.source = "related"
+        ill.match_score = 0.92
+        caption = tg.format_message(ill)
+        self.assertIn("🎯 匹配度: 92% | 📡 关联推荐", caption)
+
+        # 2. _build_settings_menu 展示实时配置
+        menu_kb = tg._build_settings_menu({
+            "filter": {"exclude_ai": True, "r18_mode": "safe", "daily_limit": 35}
+        })
+        btn_texts = [b.text for row in menu_kb.inline_keyboard for b in row]
+        self.assertIn("🤖 AI过滤: 开", btn_texts)
+        self.assertIn("🔞 R18: 全年龄", btn_texts)
+        self.assertIn("📊 每日上限: 35", btn_texts)
+
+        # 3. 卡片点赞：Toast 轻提示 + 原地更新键盘（✅ 已喜欢 / 👎 改踩 + 🚫 屏蔽画师），零群聊回复刷屏
+        await db.cache_illust(808, ["white_hair"], user_id=777, user_name="FavArtist")
+
+        class MockQuery:
+            def __init__(self, data, uid=1001):
+                self.data = data
+                self.from_user = SimpleNamespace(id=uid)
+                self.message = SimpleNamespace(chat_id=-1001, message_id=100, reply_text=self._reply_text)
+                self.answers = []
+                self.edited_texts = []
+                self.edited_markups = []
+                self.replies = []
+
+            async def answer(self, text=None, show_alert=False):
+                self.answers.append((text, show_alert))
+
+            async def edit_message_text(self, text, reply_markup=None, parse_mode=None):
+                self.edited_texts.append((text, reply_markup, parse_mode))
+
+            async def edit_message_reply_markup(self, reply_markup=None):
+                self.edited_markups.append(reply_markup)
+
+            async def _reply_text(self, text, **kwargs):
+                self.replies.append(text)
+
+        q_like = MockQuery("like:808")
+        await tg._handle_callback_query(q_like)
+        self.assertEqual(feedback_calls, [(808, "like")])
+        self.assertEqual(len(q_like.replies), 0)  # 零群聊刷屏
+        self.assertIn("已喜欢", q_like.answers[0][0])
+        kb_after_like = q_like.edited_markups[0].inline_keyboard
+        self.assertEqual(kb_after_like[0][0].text, "✅ 已喜欢")
+        self.assertEqual(kb_after_like[0][1].text, "👎 改踩")
+        self.assertEqual(kb_after_like[1][1].callback_data, "qba:777:808")
+
+        # 4. 卡片一键屏蔽画师 -> 撤销屏蔽画师
+        q_ba = MockQuery("qba:777:808")
+        await tg._handle_callback_query(q_ba)
+        self.assertTrue(await db.is_artist_blocked(777))
+        self.assertEqual(q_ba.edited_markups[0].inline_keyboard[1][1].callback_data, "uba:777:808")
+
+        q_uba = MockQuery("uba:777:808")
+        await tg._handle_callback_query(q_uba)
+        self.assertFalse(await db.is_artist_blocked(777))
+        self.assertEqual(q_uba.edited_markups[0].inline_keyboard[1][1].callback_data, "qba:777:808")
+
+        # 5. /menu 屏蔽列表支持一键解封标签与画师
+        await db.block_tag("spam_tag")
+        await db.block_artist(999, "Bad<Artist>")
+        q_list = MockQuery("menu:block:list")
+        await tg._handle_callback_query(q_list)
+        list_text, list_kb, list_pm = q_list.edited_texts[0]
+        self.assertEqual(list_pm, "HTML")
+        self.assertIn("Bad&lt;Artist&gt;", list_text)
+        list_cbs = [b.callback_data for row in list_kb.inline_keyboard for b in row]
+        self.assertIn("mubt:spam_tag", list_cbs)
+        self.assertIn("muba:999", list_cbs)
+
+        q_unblock_tag = MockQuery("mubt:spam_tag")
+        await tg._handle_callback_query(q_unblock_tag)
+        self.assertFalse(await db.is_tag_blocked("spam_tag"))
+
+        q_unblock_art = MockQuery("muba:999")
+        await tg._handle_callback_query(q_unblock_art)
+        self.assertFalse(await db.is_artist_blocked(999))
+
+        # 6. 日报双通道格式：HTML 渠道收到 <b>/<code>，纯文本渠道不含原始 ** 和反引号
+        await db.update_xp_profile({"arknights": 12.0})
+        html_received = []
+        plain_received = []
+
+        class HtmlNotifier:
+            async def send_text(self, text, buttons=None, parse_mode=None):
+                html_received.append((text, parse_mode))
+
+        class PlainNotifier:
+            async def send_text(self, text, buttons=None):
+                plain_received.append(text)
+
+        await main_mod.daily_report_task({}, [HtmlNotifier(), PlainNotifier()], profiler=None)
+        self.assertEqual(html_received[0][1], "HTML")
+        self.assertIn("<b>每日 XP 日报</b>", html_received[0][0])
+        self.assertIn("<code>arknights</code>", html_received[0][0])
+        self.assertNotIn("**", plain_received[0])
+        self.assertNotIn("`", plain_received[0])
+
 
 if __name__ == "__main__":
     unittest.main()

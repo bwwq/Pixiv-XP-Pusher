@@ -2,6 +2,7 @@
 Telegram 推送实现
 """
 import asyncio
+import hashlib
 import html
 import logging
 from io import BytesIO
@@ -21,6 +22,22 @@ except ImportError:
     HAS_PILLOW = False
 
 logger = logging.getLogger(__name__)
+
+_SOURCE_LABELS = {
+    "xp_search": "XP搜索",
+    "search": "XP搜索",
+    "subscription": "订阅更新",
+    "ranking": "排行榜",
+    "related": "关联推荐",
+    "engagement_artists": "互动画师",
+    "chain_related": "连锁推荐",
+}
+
+_R18_MODE_LABELS = {
+    "mixed": "混合",
+    "r18_only": "仅R18",
+    "safe": "全年龄",
+}
 
 
 def _escape_md(text: str) -> str:
@@ -158,6 +175,8 @@ class TelegramNotifier(BaseNotifier):
         self.batch_show_tags = batch_show_tags
         self._telegraph = None  # Telegraph 客户端（延迟初始化）
         self._pending_input = None  # 等待用户输入的状态
+        # 长标签回调 token 映射（避免超长 UTF-8 标签触发 Telegram 64 字节 callback_data 限制）
+        self._callback_token_map: dict[str, str] = {}
         
         # 日志
         logger.info(f"Telegram 推送目标: {', '.join(self.chat_ids) or '无'}")
@@ -167,6 +186,36 @@ class TelegramNotifier(BaseNotifier):
             logger.info(f"Topic 分流规则: {list(self.topic_rules.keys())}")
         if self.batch_mode == "telegraph":
             logger.info("批量模式: Telegraph")
+
+    def encode_tag_callback(self, prefix: str, tag: str) -> str:
+        """生成满足 Telegram 64 字节限制的标签回调数据；短标签直接内嵌（重启不失效），超长标签使用内存短 token"""
+        tag_str = str(tag or "").strip()
+        direct = f"{prefix}:{tag_str}"
+        if len(direct.encode("utf-8")) <= 64:
+            return direct
+        token = hashlib.md5(tag_str.encode("utf-8")).hexdigest()[:12]
+        if not hasattr(self, "_callback_token_map") or self._callback_token_map is None:
+            self._callback_token_map = {}
+        if len(self._callback_token_map) >= 500:
+            # 淘汰最早写入的一半条目，防止内存无限增长
+            for old_key in list(self._callback_token_map.keys())[:250]:
+                del self._callback_token_map[old_key]
+        self._callback_token_map[token] = tag_str
+        return f"{prefix}:#{token}"
+
+    def decode_tag_callback(self, payload: str) -> Optional[str]:
+        """解析由 encode_tag_callback 编码的标签负载"""
+        if payload.startswith("#"):
+            token_map = getattr(self, "_callback_token_map", None) or {}
+            return token_map.get(payload[1:])
+        return payload
+
+    def build_block_tag_buttons(self, tag: str) -> list[list[tuple[str, str]]]:
+        """构建推荐屏蔽提示的一键操作按钮（单行并排）"""
+        return [[
+            ("🚫 一键屏蔽", self.encode_tag_callback("cbt", tag)),
+            ("🙅 暂不屏蔽", self.encode_tag_callback("dbt", tag)),
+        ]]
 
     def _resolve_topic_id(self, illust: Illust) -> int | None:
         """根据作品标签匹配 Topic ID"""
@@ -227,14 +276,29 @@ class TelegramNotifier(BaseNotifier):
         ])
     
     def _build_settings_menu(self, config: dict) -> InlineKeyboardMarkup:
-        """构建设置菜单"""
+        """构建设置菜单（按钮直接展示当前配置值）"""
+        filter_cfg = (config or {}).get("filter") or {}
+        exclude_ai = bool(filter_cfg.get("exclude_ai", False))
+        r18_mode = str(filter_cfg.get("r18_mode", "mixed"))
+        r18_label = _R18_MODE_LABELS.get(r18_mode, r18_mode)
+        daily_limit = filter_cfg.get("daily_limit", 20)
+
         return InlineKeyboardMarkup([
             [
-                InlineKeyboardButton("🤖 AI过滤", callback_data="menu:set:ai"),
-                InlineKeyboardButton("🔞 R18模式", callback_data="menu:set:r18"),
+                InlineKeyboardButton(
+                    f"🤖 AI过滤: {'开' if exclude_ai else '关'}",
+                    callback_data="menu:set:ai",
+                ),
+                InlineKeyboardButton(
+                    f"🔞 R18: {r18_label}",
+                    callback_data="menu:set:r18",
+                ),
             ],
             [
-                InlineKeyboardButton("📊 每日上限", callback_data="menu:set:limit"),
+                InlineKeyboardButton(
+                    f"📊 每日上限: {daily_limit}",
+                    callback_data="menu:set:limit",
+                ),
                 InlineKeyboardButton("📅 推送时间", callback_data="menu:set:schedule"),
             ],
             [InlineKeyboardButton("⬅️ 返回", callback_data="menu:main")],
@@ -297,6 +361,61 @@ class TelegramNotifier(BaseNotifier):
         self._save_config_value("notifier", "telegram", "batch_show_artist", self.batch_show_artist)
         self._save_config_value("notifier", "telegram", "batch_show_tags", self.batch_show_tags)
 
+    async def _render_block_list(self, query):
+        """渲染屏蔽列表（HTML 格式 + 一键解封按钮）"""
+        import database as db
+
+        blocked_tags = await db.get_blocked_tags()
+        blocked_artists = await db.get_blocked_artists()
+
+        lines = ["📋 <b>屏蔽列表</b>\n"]
+        if blocked_tags:
+            lines.append("🏷️ <b>标签:</b>")
+            for tag in blocked_tags[:10]:
+                lines.append(f"  • <code>{html.escape(str(tag))}</code>")
+            if len(blocked_tags) > 10:
+                lines.append(f"  <i>...共 {len(blocked_tags)} 个</i>")
+        if blocked_artists:
+            lines.append("\n🎨 <b>画师:</b>")
+            for artist_id, name in blocked_artists[:10]:
+                safe_name = html.escape(str(name or "未知画师"))
+                lines.append(f"  • {safe_name} (<code>{artist_id}</code>)")
+            if len(blocked_artists) > 10:
+                lines.append(f"  <i>...共 {len(blocked_artists)} 位</i>")
+        if not blocked_tags and not blocked_artists:
+            lines.append("<i>暂无屏蔽</i>")
+        else:
+            lines.append("\n<i>点击下方按钮可一键解封：</i>")
+
+        rows = []
+        action_buttons = []
+        for tag in blocked_tags[:6]:
+            short_tag = tag if len(tag) <= 10 else f"{tag[:9]}…"
+            action_buttons.append(
+                InlineKeyboardButton(
+                    f"✅ 解封 #{short_tag}",
+                    callback_data=self.encode_tag_callback("mubt", tag),
+                )
+            )
+        for artist_id, name in blocked_artists[:4]:
+            label_name = str(name or artist_id)
+            short_name = label_name if len(label_name) <= 8 else f"{label_name[:7]}…"
+            action_buttons.append(
+                InlineKeyboardButton(
+                    f"✅ 解封画师 {short_name}",
+                    callback_data=f"muba:{artist_id}",
+                )
+            )
+        for i in range(0, len(action_buttons), 2):
+            rows.append(action_buttons[i:i + 2])
+
+        rows.append([InlineKeyboardButton("⬅️ 返回", callback_data="menu:block")])
+        await query.edit_message_text(
+            "\n".join(lines),
+            reply_markup=InlineKeyboardMarkup(rows),
+            parse_mode="HTML",
+        )
+
     async def _handle_menu_callback(self, query, data: str):
         """处理菜单回调"""
         import database as db
@@ -304,9 +423,11 @@ class TelegramNotifier(BaseNotifier):
         parts = data.split(":")
         action = parts[1] if len(parts) > 1 else ""
         sub_action = parts[2] if len(parts) > 2 else ""
+        from_user_id = getattr(getattr(query, "from_user", None), "id", None)
         
         # 主菜单
         if action == "main":
+            self._pending_input = None
             await query.edit_message_text(
                 "🤖 *XP Pusher 控制面板*",
                 reply_markup=self._build_main_menu(),
@@ -388,58 +509,50 @@ class TelegramNotifier(BaseNotifier):
         # 屏蔽管理
         elif action == "block":
             if not sub_action:
+                self._pending_input = None
                 await query.edit_message_text(
                     "🚫 *屏蔽管理*",
                     reply_markup=self._build_block_menu(),
                     parse_mode="Markdown"
                 )
             elif sub_action == "list":
-                blocked_tags = await db.get_blocked_tags()
-                blocked_artists = await db.get_blocked_artists()
-                
-                lines = ["📋 *屏蔽列表*\n"]
-                if blocked_tags:
-                    lines.append("🏷️ 标签:")
-                    for tag in blocked_tags[:10]:
-                        lines.append(f"  • `{tag}`")
-                if blocked_artists:
-                    lines.append("\n🎨 画师:")
-                    for artist_id, name in blocked_artists[:10]:
-                        lines.append(f"  • {_escape_md(name or '未知画师')} (`{artist_id}`)")
-                if not blocked_tags and not blocked_artists:
-                    lines.append("_暂无屏蔽_")
-                
-                keyboard = InlineKeyboardMarkup([[
-                    InlineKeyboardButton("⬅️ 返回", callback_data="menu:block")
-                ]])
-                await query.edit_message_text("\n".join(lines), reply_markup=keyboard, parse_mode="Markdown")
+                await self._render_block_list(query)
             elif sub_action == "tag":
                 await query.edit_message_text(
-                    "🏷️ 请回复要屏蔽的标签名称\n\n_直接发送标签名即可_",
+                    "🏷️ 请发送要屏蔽的标签名称\n\n_直接发送标签名即可（点击取消可退出）_",
                     reply_markup=InlineKeyboardMarkup([[
                         InlineKeyboardButton("⬅️ 取消", callback_data="menu:block")
                     ]]),
                     parse_mode="Markdown"
                 )
                 # 设置状态等待输入
-                self._pending_input = {"type": "block_tag", "chat_id": query.message.chat_id}
+                self._pending_input = {
+                    "type": "block_tag",
+                    "chat_id": query.message.chat_id,
+                    "user_id": from_user_id,
+                }
             elif sub_action == "artist":
                 await query.edit_message_text(
-                    "🎨 请回复要屏蔽的画师ID\n\n_发送画师ID (数字)_",
+                    "🎨 请发送要屏蔽的画师ID\n\n_直接发送数字ID即可（点击取消可退出）_",
                     reply_markup=InlineKeyboardMarkup([[
                         InlineKeyboardButton("⬅️ 取消", callback_data="menu:block")
                     ]]),
                     parse_mode="Markdown"
                 )
-                self._pending_input = {"type": "block_artist", "chat_id": query.message.chat_id}
+                self._pending_input = {
+                    "type": "block_artist",
+                    "chat_id": query.message.chat_id,
+                    "user_id": from_user_id,
+                }
         
         # 设置
         elif action == "settings" or action == "set":
             config = self._read_config()
             
             if not sub_action:
+                self._pending_input = None
                 await query.edit_message_text(
-                    "⚙️ *设置*\n\n_部分设置修改后需重启生效_",
+                    "⚙️ *设置*\n\n_点击按钮即时切换并保存_",
                     reply_markup=self._build_settings_menu(config),
                     parse_mode="Markdown"
                 )
@@ -460,25 +573,29 @@ class TelegramNotifier(BaseNotifier):
                 modes = ["mixed", "r18_only", "safe"]
                 try:
                     next_mode = modes[(modes.index(current) + 1) % len(modes)]
-                except:
+                except ValueError:
                     next_mode = "mixed"
                 
                 self._save_config_value("filter", "r18_mode", next_mode)
                 config = self._read_config()
                 await query.edit_message_text(
-                    f"✅ R18 模式已切换为: `{next_mode}`",
+                    f"✅ R18 模式已切换为: `{next_mode}` ({_R18_MODE_LABELS.get(next_mode, next_mode)})",
                     reply_markup=self._build_settings_menu(config),
                     parse_mode="Markdown"
                 )
             elif sub_action == "limit":
                 await query.edit_message_text(
-                    "📊 请回复每日推送上限 (数字)\n\n_例如: 30_",
+                    "📊 请发送每日推送上限 (数字)\n\n_例如: 30（点击取消可退出）_",
                     reply_markup=InlineKeyboardMarkup([[
                         InlineKeyboardButton("⬅️ 取消", callback_data="menu:settings")
                     ]]),
                     parse_mode="Markdown"
                 )
-                self._pending_input = {"type": "set_limit", "chat_id": query.message.chat_id}
+                self._pending_input = {
+                    "type": "set_limit",
+                    "chat_id": query.message.chat_id,
+                    "user_id": from_user_id,
+                }
             elif sub_action == "schedule":
                 if self.on_action:
                     await self.on_action("show_schedule", None)
@@ -490,6 +607,303 @@ class TelegramNotifier(BaseNotifier):
                     reply_markup=keyboard,
                     parse_mode="Markdown"
                 )
+
+    async def _handle_callback_query(self, query):
+        """统一处理所有 InlineKeyboard 回调（Toast 轻提示 + 原地更新，避免刷屏与 Flood Control）"""
+        import database as db
+
+        user_id = query.from_user.id
+
+        # 权限验证
+        if self.allowed_users and user_id not in self.allowed_users:
+            try:
+                await query.answer(f"❌ 无权限 (ID: {user_id})", show_alert=True)
+            except Exception:
+                pass
+            return
+
+        async def _safe_answer(text: Optional[str] = None, show_alert: bool = False) -> bool:
+            """安全应答回调查询，返回是否已过期（Telegram 限制 48 秒内应答）"""
+            try:
+                if text is not None:
+                    await query.answer(text=text[:200], show_alert=show_alert)
+                else:
+                    await query.answer()
+                return False
+            except Exception as e:
+                error_msg = str(e).lower()
+                is_expired = "query is too old" in error_msg or "too old" in error_msg
+                if is_expired:
+                    logger.warning(f"回调查询已过期 (用户 {user_id})")
+                else:
+                    logger.debug(f"回调应答失败: {e}")
+                return is_expired
+
+        data = query.data or ""
+
+        # ===== 1. 推荐屏蔽一键按钮：确认屏蔽 / 暂不屏蔽 / 撤销屏蔽 =====
+        if data.startswith("cbt:"):
+            tag = self.decode_tag_callback(data[4:])
+            if not tag:
+                await _safe_answer("⚠️ 该按钮已过期，请使用 /block 手动屏蔽", show_alert=True)
+                return
+            await db.block_tag(tag)
+            await db.sync_blocked_tags_to_xp()
+            await _safe_answer(f"✅ 已屏蔽标签: {tag}")
+            undo_kb = InlineKeyboardMarkup([[
+                InlineKeyboardButton("↩️ 撤销屏蔽", callback_data=self.encode_tag_callback("ubt", tag))
+            ]])
+            try:
+                await query.edit_message_text(
+                    f"✅ 已屏蔽标签 <code>{html.escape(tag)}</code>，并已从 XP 画像中移除。",
+                    reply_markup=undo_kb,
+                    parse_mode="HTML",
+                )
+            except Exception as e:
+                logger.debug(f"更新屏蔽确认消息失败: {e}")
+            return
+
+        if data.startswith("dbt:"):
+            tag = self.decode_tag_callback(data[4:])
+            if not tag:
+                await _safe_answer("⚠️ 该按钮已过期", show_alert=True)
+                return
+            await db.reset_tag_dislike_count(tag)
+            await _safe_answer(f"👌 已暂不屏蔽: {tag}")
+            try:
+                await query.edit_message_text(
+                    f"👌 已忽略，暂不屏蔽 <code>{html.escape(tag)}</code>（累计不喜欢计数已重置）。",
+                    reply_markup=None,
+                    parse_mode="HTML",
+                )
+            except Exception as e:
+                logger.debug(f"更新忽略屏蔽消息失败: {e}")
+            return
+
+        if data.startswith("ubt:"):
+            tag = self.decode_tag_callback(data[4:])
+            if not tag:
+                await _safe_answer("⚠️ 该按钮已过期，请使用 /unblock 手动取消", show_alert=True)
+                return
+            await db.unblock_tag(tag)
+            await _safe_answer(f"↩️ 已取消屏蔽: {tag}")
+            reblock_kb = InlineKeyboardMarkup([[
+                InlineKeyboardButton("🚫 重新屏蔽", callback_data=self.encode_tag_callback("cbt", tag))
+            ]])
+            try:
+                await query.edit_message_text(
+                    f"↩️ 已撤销屏蔽标签 <code>{html.escape(tag)}</code>。",
+                    reply_markup=reblock_kb,
+                    parse_mode="HTML",
+                )
+            except Exception as e:
+                logger.debug(f"更新撤销屏蔽消息失败: {e}")
+            return
+
+        # ===== 2. /menu 屏蔽列表内的一键解封 =====
+        if data.startswith("mubt:"):
+            tag = self.decode_tag_callback(data[5:])
+            if not tag:
+                await _safe_answer("⚠️ 该按钮已过期，请刷新列表", show_alert=True)
+                return
+            await db.unblock_tag(tag)
+            await _safe_answer(f"✅ 已解封标签: {tag}")
+            try:
+                await self._render_block_list(query)
+            except Exception as e:
+                logger.debug(f"刷新屏蔽列表失败: {e}")
+            return
+
+        if data.startswith("muba:"):
+            try:
+                artist_id = int(data[5:])
+            except ValueError:
+                await _safe_answer("❌ 画师ID无效", show_alert=True)
+                return
+            await db.unblock_artist(artist_id)
+            await _safe_answer(f"✅ 已解封画师: {artist_id}")
+            try:
+                await self._render_block_list(query)
+            except Exception as e:
+                logger.debug(f"刷新屏蔽列表失败: {e}")
+            return
+
+        # ===== 3. 推送卡片一键屏蔽/撤销屏蔽画师 =====
+        if data.startswith("qba:") or data.startswith("uba:"):
+            parts = data.split(":")
+            if len(parts) >= 3 and parts[1].isdigit() and parts[2].isdigit():
+                action_code, artist_id, illust_id = parts[0], int(parts[1]), int(parts[2])
+                cached = await db.get_cached_illust(illust_id)
+                artist_name = (cached or {}).get("user_name") or None
+                prev_fb = await db.get_feedback_action(illust_id)
+
+                if action_code == "qba":
+                    await db.block_artist(artist_id, artist_name)
+                    label = artist_name or str(artist_id)
+                    await _safe_answer(f"🚫 已屏蔽画师 {label}")
+                    new_kb = self._build_keyboard(
+                        illust_id,
+                        artist_id=artist_id,
+                        feedback_state=prev_fb,
+                        artist_blocked=True,
+                    )
+                else:
+                    await db.unblock_artist(artist_id)
+                    await _safe_answer(f"↩️ 已取消屏蔽画师 {artist_id}")
+                    new_kb = self._build_keyboard(
+                        illust_id,
+                        artist_id=artist_id,
+                        feedback_state=prev_fb,
+                        artist_blocked=False,
+                    )
+                try:
+                    await query.edit_message_reply_markup(reply_markup=new_kb)
+                except Exception as e:
+                    if "not modified" not in str(e).lower():
+                        logger.debug(f"更新卡片画师屏蔽按钮失败: {e}")
+                return
+
+        # ===== 4. 菜单、重试与 Telegraph 批量反馈 =====
+        if data.startswith("retry_ai:"):
+            await _safe_answer("🔄 已提交重试")
+            if self.on_action:
+                error_id = int(data.split(":")[1])
+                await self.on_action("retry_ai", error_id)
+                await query.edit_message_text("🔄 已提交重试请求，请稍候...")
+            else:
+                await query.message.reply_text("❌ 未配置动作处理")
+            return
+
+        if data.startswith("menu:"):
+            await _safe_answer()
+            await self._handle_menu_callback(query, data)
+            return
+
+        if data == "batch_like":
+            await _safe_answer()
+            illust_ids = await db.get_batch_all_illust_ids(
+                query.message.message_id,
+                str(query.message.chat_id),
+            )
+            if illust_ids:
+                keyboard = self._build_batch_select_keyboard("like", len(illust_ids))
+                await query.edit_message_reply_markup(reply_markup=keyboard)
+            return
+
+        if data == "batch_dislike":
+            await _safe_answer()
+            illust_ids = await db.get_batch_all_illust_ids(
+                query.message.message_id,
+                str(query.message.chat_id),
+            )
+            if illust_ids:
+                keyboard = self._build_batch_select_keyboard("dislike", len(illust_ids))
+                await query.edit_message_reply_markup(reply_markup=keyboard)
+            return
+
+        if data.startswith("batch_select:"):
+            parts = data.split(":")
+            action = parts[1]
+            index = int(parts[2])
+
+            illust_id = await db.get_batch_illust_id(
+                query.message.message_id,
+                str(query.message.chat_id),
+                index,
+            )
+            emoji = "❤️" if action == "like" else "👎"
+            if illust_id:
+                await self.handle_feedback(illust_id, action)
+                await _safe_answer(f"{emoji} 已记录 #{index} 的反馈")
+            else:
+                await _safe_answer("⚠️ 未找到对应作品")
+
+            keyboard = InlineKeyboardMarkup([[
+                InlineKeyboardButton("❤️ 喜欢", callback_data="batch_like"),
+                InlineKeyboardButton("👎 不喜欢", callback_data="batch_dislike"),
+            ]])
+            try:
+                await query.edit_message_reply_markup(reply_markup=keyboard)
+            except Exception:
+                pass
+            return
+
+        if data.startswith("batch_all:"):
+            action = data.split(":")[1]
+            illust_ids = await db.get_batch_all_illust_ids(
+                query.message.message_id,
+                str(query.message.chat_id),
+            )
+            for illust_id in illust_ids:
+                await self.handle_feedback(illust_id, action)
+
+            emoji = "❤️" if action == "like" else "👎"
+            await _safe_answer(f"{emoji} 已对全部 {len(illust_ids)} 个作品记录反馈")
+            try:
+                await query.edit_message_reply_markup(reply_markup=None)
+            except Exception:
+                pass
+            return
+
+        if data == "batch_cancel":
+            await _safe_answer()
+            keyboard = InlineKeyboardMarkup([[
+                InlineKeyboardButton("❤️ 喜欢", callback_data="batch_like"),
+                InlineKeyboardButton("👎 不喜欢", callback_data="batch_dislike"),
+            ]])
+            await query.edit_message_reply_markup(reply_markup=keyboard)
+            return
+
+        # ===== 5. 单作品卡片反馈：Toast + 原地切换按钮（零群聊刷屏） =====
+        if ":" in data:
+            action, illust_id_str = data.split(":", 1)
+            if action in ("like", "dislike") and illust_id_str.isdigit():
+                iid = int(illust_id_str)
+                try:
+                    prev_fb = await db.get_feedback_action(iid)
+                    await self.handle_feedback(iid, action)
+
+                    if prev_fb == action:
+                        toast_text = "✅ 已是当前状态"
+                    elif action == "like":
+                        toast_text = "❤️ 已喜欢并同步 Pixiv 收藏"
+                    else:
+                        toast_text = "👎 已记录不喜欢（可点按钮改喜欢或屏蔽画师）"
+                    is_query_expired = await _safe_answer(toast_text)
+
+                    cached = await db.get_cached_illust(iid)
+                    artist_id = (cached or {}).get("user_id") or None
+                    artist_blocked = await db.is_artist_blocked(artist_id) if artist_id else False
+
+                    new_kb = self._build_keyboard(
+                        iid,
+                        artist_id=artist_id,
+                        feedback_state=action,
+                        artist_blocked=artist_blocked,
+                    )
+                    markup_updated = False
+                    try:
+                        await query.edit_message_reply_markup(reply_markup=new_kb)
+                        markup_updated = True
+                    except Exception as e:
+                        if "not modified" in str(e).lower():
+                            markup_updated = True
+                        else:
+                            logger.debug(f"更新卡片按钮失败 ({action} {iid}): {e}")
+
+                    # 仅在按钮更新失败且回调已过期（Toast 未显示）时才发兜底提示，避免刷屏
+                    if not markup_updated and is_query_expired:
+                        emoji = "❤️" if action == "like" else "👎"
+                        try:
+                            await query.message.reply_text(f"{emoji} 已记录反馈")
+                        except Exception as e2:
+                            logger.warning(f"发送兜底反馈确认失败: {e2}")
+                except Exception as e:
+                    logger.error(f"处理反馈失败 ({action} {iid}): {e}")
+                    await _safe_answer(f"❌ 处理失败: {e}", show_alert=True)
+                return
+
+        await _safe_answer()
 
 
 
@@ -619,161 +1033,9 @@ class TelegramNotifier(BaseNotifier):
         
         # 处理按钮回调
         async def callback_handler(update, context):
-            query = update.callback_query
-            user_id = query.from_user.id
-            
-            # 权限验证
-            # 权限验证
-            if self.allowed_users and user_id not in self.allowed_users:
-                await query.answer(f"❌ 无权限 (ID: {user_id})", show_alert=True)
-                return
-            
-            # 检测回调是否过期（Telegram 限制回调查询必须在 48 秒内响应）
-            is_query_expired = False
-            try:
-                await query.answer()
-            except Exception as e:
-                error_msg = str(e).lower()
-                is_query_expired = "query is too old" in error_msg or "too old" in error_msg
-                if is_query_expired:
-                    logger.warning(f"回调查询已过期 (用户 {user_id})，将使用消息回复方式确认")
-                else:
-                    logger.debug(f"回调应答失败: {e}")
-            
-            data = query.data
-            
-            if data.startswith("retry_ai:"):
-                # 处理重试动作
-                if self.on_action:
-                    error_id = int(data.split(":")[1])
-                    await self.on_action("retry_ai", error_id)
-                    await query.edit_message_text("🔄 已提交重试请求，请稍候...")
-                else:
-                    await query.message.reply_text("❌ 未配置动作处理")
-                return
-            
-            # ===== 菜单回调处理 =====
-            if data.startswith("menu:"):
-                await self._handle_menu_callback(query, data)
-                return
-            
-            if data == "batch_like":
-                # 显示作品选择按钮
-                import database as db
-                illust_ids = await db.get_batch_all_illust_ids(
-                    query.message.message_id, 
-                    str(query.message.chat_id)
-                )
-                if illust_ids:
-                    keyboard = self._build_batch_select_keyboard("like", len(illust_ids))
-                    await query.edit_message_reply_markup(reply_markup=keyboard)
-                return
-            
-            if data == "batch_dislike":
-                import database as db
-                illust_ids = await db.get_batch_all_illust_ids(
-                    query.message.message_id, 
-                    str(query.message.chat_id)
-                )
-                if illust_ids:
-                    keyboard = self._build_batch_select_keyboard("dislike", len(illust_ids))
-                    await query.edit_message_reply_markup(reply_markup=keyboard)
-                return
-            
-            if data.startswith("batch_select:"):
-                # 格式: batch_select:like:3
-                import database as db
-                parts = data.split(":")
-                action = parts[1]  # like or dislike
-                index = int(parts[2])  # 1-based
-                
-                illust_id = await db.get_batch_illust_id(
-                    query.message.message_id,
-                    str(query.message.chat_id),
-                    index
-                )
-                if illust_id:
-                    await self.handle_feedback(illust_id, action)
-                    emoji = "❤️" if action == "like" else "👎"
-                    await query.message.reply_text(f"{emoji} 已记录 #{index} 的反馈")
-                
-                # 恢复原始按钮
-                keyboard = InlineKeyboardMarkup([
-                    [
-                        InlineKeyboardButton("❤️ 喜欢", callback_data="batch_like"),
-                        InlineKeyboardButton("👎 不喜欢", callback_data="batch_dislike"),
-                    ]
-                ])
-                await query.edit_message_reply_markup(reply_markup=keyboard)
-                return
-            
-            if data.startswith("batch_all:"):
-                # 格式: batch_all:like
-                import database as db
-                action = data.split(":")[1]
-                
-                illust_ids = await db.get_batch_all_illust_ids(
-                    query.message.message_id,
-                    str(query.message.chat_id)
-                )
-                for illust_id in illust_ids:
-                    await self.handle_feedback(illust_id, action)
-                
-                emoji = "❤️" if action == "like" else "👎"
-                await query.message.reply_text(f"{emoji} 已对全部 {len(illust_ids)} 个作品记录反馈")
-                await query.edit_message_reply_markup(reply_markup=None)
-                return
-            
-            if data == "batch_cancel":
-                # 恢复原始按钮
-                keyboard = InlineKeyboardMarkup([
-                    [
-                        InlineKeyboardButton("❤️ 喜欢", callback_data="batch_like"),
-                        InlineKeyboardButton("👎 不喜欢", callback_data="batch_dislike"),
-                    ]
-                ])
-                await query.edit_message_reply_markup(reply_markup=keyboard)
-                return
-
-            if ":" in data:
-                action, illust_id = data.split(":")
-                if action in ("like", "dislike"):
-                    try:
-                        await self.handle_feedback(int(illust_id), action)
-                        
-                        emoji = "❤️" if action == "like" else "👎"
-                        # 发送反馈确认消息
-                        try:
-                            # 只有回调未过期时才尝试编辑消息按钮
-                            if not is_query_expired:
-                                await query.edit_message_reply_markup(reply_markup=None)
-                            # 无论回调是否过期都发送确认消息
-                            await query.message.reply_text(f"{emoji} 已记录反馈")
-                        except Exception as e:
-                            # 编辑消息失败时，尝试直接发送消息确认
-                            logger.debug(f"更新消息失败: {e}")
-                            try:
-                                await self.bot.send_message(
-                                    chat_id=query.message.chat_id,
-                                    text=f"{emoji} 已记录反馈"
-                                )
-                            except Exception as e2:
-                                logger.warning(f"发送确认消息失败: {e2}")
-                    except Exception as e:
-                        logger.error(f"处理反馈失败 ({action} {illust_id}): {e}")
-                        try:
-                            await query.message.reply_text(f"❌ 处理失败: {e}")
-                        except:
-                            # 最后尝试直接发送
-                            try:
-                                await self.bot.send_message(
-                                    chat_id=query.message.chat_id,
-                                    text=f"❌ 处理失败: {e}"
-                                )
-                            except:
-                                pass
+            await self._handle_callback_query(update.callback_query)
         
-        # 处理回复消息（1=喜欢, 2=不喜欢, 或输入内容）
+        # 处理文本/回复消息（等待输入 或 回复卡片 1=喜欢 / 2=不喜欢）
         async def reply_handler(update, context):
             message = update.message
             if not message:
@@ -789,39 +1051,50 @@ class TelegramNotifier(BaseNotifier):
                 return
             text = message.text.strip()
             
-            # ===== 处理等待输入 =====
+            # ===== 处理等待输入（无需强制引用回复，直接发送即可） =====
             if self._pending_input and self._pending_input.get("chat_id") == message.chat_id:
-                input_type = self._pending_input.get("type")
-                self._pending_input = None  # 清除状态，避免死循环
-                
-                try:
-                    if input_type == "block_tag":
-                        from database import block_tag, sync_blocked_tags_to_xp
-                        await block_tag(text)
-                        await sync_blocked_tags_to_xp()
-                        await message.reply_text(f"✅ 已屏蔽标签: `{text}`", parse_mode="Markdown")
-                        
-                    elif input_type == "block_artist":
-                        if not text.isdigit():
-                            await message.reply_text("❌ 画师ID必须是数字")
-                            return
-                        from database import block_artist
-                        await block_artist(int(text))
-                        await message.reply_text(f"✅ 已屏蔽画师: `{text}`", parse_mode="Markdown")
-                        
-                    elif input_type == "set_limit":
-                        if not text.isdigit():
-                            await message.reply_text("❌ 必须输入数字")
-                            return
-                        limit = int(text)
-                        # 更新配置
-                        self._save_config_value("filter", "daily_limit", limit)
-                        await message.reply_text(f"✅ 每日推送上限已设置为: `{limit}`", parse_mode="Markdown")
-                        
-                except Exception as e:
-                    await message.reply_text(f"❌ 操作失败: {e}")
-                
-                return
+                expected_uid = self._pending_input.get("user_id")
+                if expected_uid is None or expected_uid == user_id:
+                    input_type = self._pending_input.get("type")
+                    self._pending_input = None  # 清除状态，避免死循环
+                    
+                    try:
+                        if input_type == "block_tag":
+                            from database import block_tag, sync_blocked_tags_to_xp
+                            await block_tag(text)
+                            await sync_blocked_tags_to_xp()
+                            await message.reply_text(
+                                f"✅ 已屏蔽标签: <code>{html.escape(text)}</code>",
+                                parse_mode="HTML",
+                            )
+                            
+                        elif input_type == "block_artist":
+                            if not text.isdigit():
+                                await message.reply_text("❌ 画师ID必须是数字")
+                                return
+                            from database import block_artist
+                            await block_artist(int(text))
+                            await message.reply_text(
+                                f"✅ 已屏蔽画师: <code>{html.escape(text)}</code>",
+                                parse_mode="HTML",
+                            )
+                            
+                        elif input_type == "set_limit":
+                            if not text.isdigit():
+                                await message.reply_text("❌ 必须输入数字")
+                                return
+                            limit = int(text)
+                            # 更新配置
+                            self._save_config_value("filter", "daily_limit", limit)
+                            await message.reply_text(
+                                f"✅ 每日推送上限已设置为: <code>{limit}</code>",
+                                parse_mode="HTML",
+                            )
+                            
+                    except Exception as e:
+                        await message.reply_text(f"❌ 操作失败: {e}")
+                    
+                    return
 
             if not message.reply_to_message:
                 return
@@ -1205,7 +1478,7 @@ class TelegramNotifier(BaseNotifier):
         self._app.add_handler(CommandHandler("start", cmd_menu))  # /start 也打开菜单
         self._app.add_handler(CommandHandler("help", cmd_help))
         self._app.add_handler(CallbackQueryHandler(callback_handler))
-        self._app.add_handler(MessageHandler(filters.REPLY & filters.TEXT, reply_handler))
+        self._app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, reply_handler))
         
         # 添加错误处理器，捕获轮询过程中的错误
         async def error_handler(update, context):
@@ -1227,6 +1500,8 @@ class TelegramNotifier(BaseNotifier):
                 BotCommand("push", "🚀 立即推送"),
                 BotCommand("xp", "🎯 查看XP画像"),
                 BotCommand("stats", "📈 策略表现"),
+                BotCommand("block", "🚫 屏蔽标签/列表"),
+                BotCommand("schedule", "⏰ 推送时间设置"),
                 BotCommand("batch", "📦 批量模式"),
                 BotCommand("help", "ℹ️ 帮助信息"),
             ]
@@ -1565,21 +1840,40 @@ class TelegramNotifier(BaseNotifier):
         
         return InlineKeyboardMarkup(rows)
         
-    async def send_text(self, text: str, buttons: list[tuple[str, str]] | None = None) -> bool:
-        """发送文本消息到所有目标"""
+    async def send_text(
+        self,
+        text: str,
+        buttons: list[tuple[str, str]] | list[list[tuple[str, str]]] | None = None,
+        parse_mode: Optional[str] = None,
+    ) -> bool:
+        """发送文本消息到所有目标（支持扁平按钮或二维多列按钮行 + 可选 parse_mode）"""
         markup = None
         if buttons:
-            kb = [[InlineKeyboardButton(label, callback_data=data)] for label, data in buttons]
-            markup = InlineKeyboardMarkup(kb)
+            first = buttons[0]
+            if isinstance(first, list):
+                kb = [
+                    [InlineKeyboardButton(label, callback_data=data) for label, data in row]
+                    for row in buttons
+                    if row
+                ]
+            else:
+                kb = [[InlineKeyboardButton(label, callback_data=data)] for label, data in buttons]
+            if kb:
+                markup = InlineKeyboardMarkup(kb)
         
         success = True
         for chat_id in self.chat_ids:
             try:
-                await _retry_on_flood(lambda cid=chat_id: self.bot.send_message(
+                kwargs = {
+                    "reply_markup": markup,
+                    "message_thread_id": self.thread_id,
+                }
+                if parse_mode:
+                    kwargs["parse_mode"] = parse_mode
+                await _retry_on_flood(lambda cid=chat_id, kw=kwargs: self.bot.send_message(
                     cid,
                     text,
-                    reply_markup=markup,
-                    message_thread_id=self.thread_id,
+                    **kw,
                 ))
             except Exception as e:
                 logger.error(f"Telegram 发送文本到 {chat_id} 失败: {e}")
@@ -1615,7 +1909,7 @@ class TelegramNotifier(BaseNotifier):
                 if message_prefix:
                     caption = f"{html.escape(message_prefix)}\n\n{caption}"
                 
-                keyboard = self._build_keyboard(illust.id)
+                keyboard = self._build_keyboard(illust.id, artist_id=getattr(illust, "user_id", None))
                 topic_id = self._resolve_topic_id(illust)
                 
                 # 下载图片
@@ -1681,7 +1975,7 @@ class TelegramNotifier(BaseNotifier):
     async def _send_single(self, illust: Illust) -> bool:
         """发送单个作品"""
         caption = self.format_message(illust)
-        keyboard = self._build_keyboard(illust.id)
+        keyboard = self._build_keyboard(illust.id, artist_id=getattr(illust, "user_id", None))
         
         # 动态 Topic ID
         topic_id = self._resolve_topic_id(illust)
@@ -1927,30 +2221,69 @@ class TelegramNotifier(BaseNotifier):
         r18_mark = "🔞 " if illust.is_r18 else ""
         ugoira_mark = "🎞️ " if getattr(illust, 'type', 'illust') == 'ugoira' else ""
         
-        # 获取匹配度（如果有）
+        # 获取匹配度与推荐来源（合并同行展示，保持卡片紧凑）
         match_score = getattr(illust, 'match_score', None)
-        match_line = f"🎯 匹配度: {match_score*100:.0f}%\n" if match_score is not None else ""
+        raw_source = getattr(illust, 'source', None)
+        source_label = _SOURCE_LABELS.get(raw_source, "") if raw_source else ""
+
+        meta_parts = []
+        if match_score is not None:
+            meta_parts.append(f"🎯 匹配度: {match_score*100:.0f}%")
+        if source_label:
+            meta_parts.append(f"📡 {source_label}")
+        meta_line = f"{' | '.join(meta_parts)}\n" if meta_parts else ""
         
         return (
             f"{r18_mark}{ugoira_mark}🎨 <b>{safe_title}</b>\n"
             f"👤 {safe_user} (ID: {illust.user_id})\n"
             f"❤️ {illust.bookmark_count} | 👀 {illust.view_count}\n"
-            f"{match_line}"
+            f"{meta_line}"
             f"🏷️ {tags}\n"
             f"🔗 <a href=\"https://pixiv.net/i/{illust.id}\">原图链接</a>"
         )
     
-    def _build_keyboard(self, illust_id: int) -> InlineKeyboardMarkup:
-        """构建反馈按钮"""
-        return InlineKeyboardMarkup([
-            [
+    def _build_keyboard(
+        self,
+        illust_id: int,
+        artist_id: Optional[int] = None,
+        feedback_state: Optional[str] = None,
+        artist_blocked: bool = False,
+    ) -> InlineKeyboardMarkup:
+        """构建作品卡片交互按钮（支持原地反馈状态切换 + 一键屏蔽/撤销屏蔽画师）"""
+        if feedback_state == "like":
+            row1 = [
+                InlineKeyboardButton("✅ 已喜欢", callback_data=f"like:{illust_id}"),
+                InlineKeyboardButton("👎 改踩", callback_data=f"dislike:{illust_id}"),
+            ]
+        elif feedback_state == "dislike":
+            row1 = [
+                InlineKeyboardButton("❤️ 改喜欢", callback_data=f"like:{illust_id}"),
+                InlineKeyboardButton("👎 已踩", callback_data=f"dislike:{illust_id}"),
+            ]
+        else:
+            row1 = [
                 InlineKeyboardButton("❤️ 喜欢", callback_data=f"like:{illust_id}"),
                 InlineKeyboardButton("👎 不喜欢", callback_data=f"dislike:{illust_id}"),
-            ],
-            [
-                InlineKeyboardButton("🔗 查看原图", url=f"https://pixiv.net/i/{illust_id}"),
             ]
-        ])
+
+        row2 = [InlineKeyboardButton("🔗 查看原图", url=f"https://pixiv.net/i/{illust_id}")]
+        if artist_id:
+            if artist_blocked:
+                row2.append(
+                    InlineKeyboardButton(
+                        "↩️ 撤销屏蔽画师",
+                        callback_data=f"uba:{artist_id}:{illust_id}",
+                    )
+                )
+            else:
+                row2.append(
+                    InlineKeyboardButton(
+                        "🚫 屏蔽画师",
+                        callback_data=f"qba:{artist_id}:{illust_id}",
+                    )
+                )
+
+        return InlineKeyboardMarkup([row1, row2])
     
     async def handle_feedback(self, illust_id: int, action: str) -> bool:
         """处理反馈回调"""
