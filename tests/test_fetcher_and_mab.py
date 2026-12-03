@@ -300,6 +300,7 @@ class FetcherAndMabTests(unittest.IsolatedAsyncioTestCase):
         recorded_limits = {}
 
         async def fake_select(total_limit):
+            fetcher._last_mab_scores = {"related": 0.6, "xp_search": 0.2}
             return {
                 "subscription": 60,
                 "engagement_artists": 60,
@@ -328,10 +329,10 @@ class FetcherAndMabTests(unittest.IsolatedAsyncioTestCase):
         fetcher.discover_related = fake_related
 
         items = await fetcher.fetch_content([("white_tights", 4.0)], total_limit=200)
-        # 55 + 60 = 115 溢出：related 从 30 补到上限 45 (+15)，xp_search 从 50 补到 150 (+100)
-        self.assertEqual(recorded_limits["related"], 45)
-        self.assertEqual(recorded_limits["xp_search"], 150)
-        self.assertEqual(len(items), 5 + 45 + 150)
+        # 55 + 60 = 115 溢出，按 MAB 分数 0.6 vs 0.2 (75% vs 25%) 分配，related 上限 110 (55%) -> +80 达 110，xp_search +35 达 85
+        self.assertEqual(recorded_limits["related"], 110)
+        self.assertEqual(recorded_limits["xp_search"], 85)
+        self.assertEqual(len(items), 5 + 110 + 85)
 
     async def test_mab_decay_strategy_stats_and_effective_window(self):
         async with db.connect_db() as conn:
