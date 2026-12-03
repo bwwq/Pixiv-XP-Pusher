@@ -245,6 +245,39 @@ class WebAndConcurrencyTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(ok)
         self.assertEqual(len(sent_texts), 2)
 
+    async def test_telegram_html_and_markdown_escaping(self):
+        from notifier.telegram import TelegramNotifier, _escape_md
+
+        tg = TelegramNotifier(bot_token="123:ABC", chat_ids=[-1001])
+        ill = _make_illust(555, tags=["A&B", "<3_tag"])
+        ill.title = "Title <3 & > All"
+        ill.user_name = "Artist <A&B>"
+        msg = tg.format_message(ill)
+        self.assertIn("<b>Title &lt;3 &amp; &gt; All</b>", msg)
+        self.assertIn("Artist &lt;A&amp;B&gt;", msg)
+        self.assertIn("#A&amp;B #&lt;3_tag", msg)
+
+        self.assertEqual(_escape_md("dang_geun* [test]`"), r"dang\_geun\* \[test\]\`")
+
+        # 测试 /menu -> 策略表现回调不会输出未转义的 xp_search / engagement_artists
+        await db.update_strategy_stats("xp_search", is_success=True)
+        await db.update_strategy_stats("engagement_artists", is_success=False)
+
+        edited_texts = []
+
+        class FakeQuery:
+            async def edit_message_text(self, text, reply_markup=None, parse_mode=None):
+                edited_texts.append((text, parse_mode))
+
+        await tg._handle_menu_callback(FakeQuery(), "menu:stats")
+        self.assertEqual(len(edited_texts), 1)
+        rendered, pm = edited_texts[0]
+        self.assertEqual(pm, "Markdown")
+        self.assertNotIn("xp_search", rendered)
+        self.assertNotIn("engagement_artists", rendered)
+        self.assertIn("XP搜索", rendered)
+        self.assertIn("互动画师", rendered)
+
 
 if __name__ == "__main__":
     unittest.main()
