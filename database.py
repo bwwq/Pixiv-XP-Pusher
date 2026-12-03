@@ -640,6 +640,23 @@ async def increment_tag_dislike(tag: str) -> int:
         return row[0] if row else 0
 
 
+async def reset_tag_dislike_count(tag: str) -> bool:
+    """重置指定 Tag（含原始小写与归一化形式）的累计否认计数"""
+    raw = str(tag or "").lower().strip()
+    norm = normalize_tag(tag) if tag else ""
+    targets = list({t for t in (raw, norm) if t})
+    if not targets:
+        return False
+    placeholders = ",".join("?" * len(targets))
+    async with connect_db() as db:
+        cursor = await db.execute(
+            f"UPDATE tag_blacklist SET dislike_count = 0 WHERE tag IN ({placeholders})",
+            targets,
+        )
+        await db.commit()
+        return cursor.rowcount > 0
+
+
 async def get_blacklisted_tags() -> set[str]:
     """获取所有黑名单Tag"""
     async with connect_db() as db:
