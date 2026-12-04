@@ -264,6 +264,18 @@ class FilterAndRankingTests(unittest.IsolatedAsyncioTestCase):
             await _retry_on_flood(fail_bad_request, max_retries=3)
         self.assertEqual(calls, 1)
 
+    async def test_ai_scorer_blend_scores_group_normalizes_variance(self):
+        scorer = AIScorer({"enabled": False, "score_weight": 0.3})
+        # base_scores 跨度窄 (0.10)，ai_scores 跨度宽 (0.80)
+        base_scores = {1: 0.70, 2: 0.60}
+        ai_scores = {1: 0.10, 2: 0.90}
+        blended = scorer.blend_scores(base_scores, ai_scores)
+        # 组内归一化后: id=1 -> 0.7*1.0 + 0.3*0.0 = 0.70; id=2 -> 0.7*0.0 + 0.3*1.0 = 0.30
+        # 严格体现 70% 基础分 vs 30% AI 权重，而非被 AI 的大方差反超
+        self.assertAlmostEqual(blended[1], 0.70, places=5)
+        self.assertAlmostEqual(blended[2], 0.30, places=5)
+        self.assertGreater(blended[1], blended[2])
+
 
 if __name__ == "__main__":
     unittest.main()

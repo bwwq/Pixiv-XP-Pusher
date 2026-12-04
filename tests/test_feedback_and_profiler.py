@@ -102,10 +102,14 @@ class FeedbackAndProfilerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await db.get_artist_score(88), 1.0)
         self.assertEqual(await db.get_strategy_stats("related"), (1, 1))
 
-        # 重建画像后反馈增量仍然保留
+        # 重建画像后反馈增量仍然保留，且与实时写入严格一致（无锯齿跳变）
+        from profiler import compress_feedback_delta
+        expected_delta = compress_feedback_delta(0.6)
+        realtime_profile = await db.get_xp_profile()
         rebuilt = await profiler.build_profile(user_id=1, scan_limit=50)
-        self.assertAlmostEqual(rebuilt["white_hair"], base_w + 0.6, places=5)
-        self.assertAlmostEqual(rebuilt["bunny_suit"], 0.6, places=5)
+        self.assertAlmostEqual(realtime_profile["white_hair"], base_w + expected_delta, places=5)
+        self.assertAlmostEqual(rebuilt["white_hair"], base_w + expected_delta, places=5)
+        self.assertAlmostEqual(rebuilt["bunny_suit"], expected_delta, places=5)
 
         # 改主意 like -> dislike：画师分应补差值 -2.0（1.0 -> -1.0）
         res3 = await profiler.apply_feedback(liked_illust, "dislike", {"dislike_penalty": 0.3}, update_mab=True)
@@ -304,6 +308,32 @@ class FeedbackAndProfilerTests(unittest.IsolatedAsyncioTestCase):
             )
             row = await cur.fetchone()
             self.assertEqual(row[0], 2)
+
+    async def test_feedback_saturation_prevents_explosion_and_sawtooth(self):
+        from profiler import compress_feedback_delta
+
+        bms = [_make_illust(7000 + i, ["arknights_endfield"], user_id=200 + i) for i in range(10)]
+        client = FakeBookmarkClient([bms], eof=True)
+        profiler = XPProfiler(client=client)
+        base_profile = await profiler.build_profile(user_id=1, scan_limit=50)
+        base_w = base_profile["arknights_endfield"]
+
+        # 连续 25 次点赞 (+0.5 * 25 = +12.5 原始增量)
+        for i in range(25):
+            await profiler.apply_feedback(
+                _make_illust(8000 + i, ["arknights_endfield"], user_id=300 + i),
+                "like",
+                {"like_boost": 0.5},
+            )
+
+        realtime_w = (await db.get_xp_profile())["arknights_endfield"]
+        rebuilt_w = (await profiler.build_profile(user_id=1, scan_limit=50))["arknights_endfield"]
+        expected = base_w + compress_feedback_delta(12.5)
+
+        # 必须平滑饱和在 base_w + 2.5 以内（绝不爆炸到 base_w + 12.5），且实时值 == 重建值无锯齿
+        self.assertLessEqual(realtime_w, base_w + 2.501)
+        self.assertAlmostEqual(realtime_w, expected, places=5)
+        self.assertAlmostEqual(rebuilt_w, realtime_w, places=5)
 
 
 if __name__ == "__main__":

@@ -99,17 +99,6 @@ class ContentFetcher:
 
         return active
     
-    def _adaptive_threshold(self, base: int, tag_weight: float, is_combination: bool = False) -> int:
-        """
-        自适应收藏阈值
-        """
-        multiplier = max(0.3, tag_weight)
-        
-        if is_combination:
-            multiplier *= 0.5
-        
-        return max(100, int(base * multiplier))
-    
     async def discover(
         self,
         xp_tags: list[tuple[str, float]],
