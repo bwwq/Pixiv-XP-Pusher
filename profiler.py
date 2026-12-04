@@ -349,6 +349,17 @@ def compute_tag_dislike_tolerance(
     return effective_threshold, negative_scale
 
 
+def compress_feedback_delta(raw_delta: float, scale: float = 2.5) -> float:
+    """
+    将线性累计的用户反馈增量平滑压缩到与 log1p(weighted_tf) 对齐的有界区间 (-scale, +scale)：
+    - 在 0 附近导数为 1（小额赞/踩灵敏度与原始 like_boost/dislike_penalty 基本一致）；
+    - 连续大量点赞平滑饱和在 +2.5，彻底消除单标签线性膨胀至 15+ 拽高 W_ref 的马太效应；
+    - 实时反馈写入与 build_profile 重建共享同一函数，彻底消除重建时的锯齿跳变。
+    """
+    s = max(0.5, float(scale))
+    return s * math.tanh(float(raw_delta or 0.0) / s)
+
+
 async def process_feedback_in_db(
     illust_id: int,
     action: str | int,
@@ -438,6 +449,7 @@ async def process_feedback_in_db(
     ai_cache = await db.get_ai_cache_map()
     profile = await db.get_xp_profile()
     max_weight = max(profile.values()) if profile else 1.0
+    existing_deltas = await db.get_tag_feedback_deltas()
 
     # 去重映射后的有效标签，避免同一作品多个同义词重复计分
     resolved_tags: list[str] = []
@@ -460,13 +472,18 @@ async def process_feedback_in_db(
 
     for normalized in resolved_tags:
         if normalized_action == "like":
+            old_raw = existing_deltas.get(normalized, 0.0)
+            new_raw = old_raw + like_boost
+            effective_step = compress_feedback_delta(new_raw) - compress_feedback_delta(old_raw)
+            existing_deltas[normalized] = new_raw
+
             await db.adjust_tag_feedback_delta(normalized, like_boost)
-            await db.adjust_tag_weight(normalized, like_boost)
+            await db.adjust_tag_weight(normalized, effective_step)
             # 点赞回血：衰减已有负向画像权重并递减 dislike_count，避免高频大类长期单向累加误伤
             decay_amt = dislike_penalty if prev_action == "dislike" else like_boost * 0.5
             await db.decay_negative_weight(normalized, decay_amt)
             await db.decrement_tag_dislike(normalized, step=1)
-            logger.debug(f"Tag '{normalized}' 权重 +{like_boost}（已回血负向记录）")
+            logger.debug(f"Tag '{normalized}' 权重 {effective_step:+.3f} (累计原始增量={new_raw:+.2f}，已回血负向记录)")
 
         elif normalized_action == "dislike":
             current_weight = profile.get(normalized, 0.0)
@@ -487,8 +504,13 @@ async def process_feedback_in_db(
             adjusted_penalty = dislike_penalty * (1.0 - weight_ratio * 0.5)
             neg_penalty = adjusted_penalty * negative_scale
 
+            old_raw = existing_deltas.get(normalized, 0.0)
+            new_raw = old_raw - adjusted_penalty
+            effective_step = compress_feedback_delta(new_raw) - compress_feedback_delta(old_raw)
+            existing_deltas[normalized] = new_raw
+
             await db.adjust_tag_feedback_delta(normalized, -adjusted_penalty)
-            await db.adjust_tag_weight(normalized, -adjusted_penalty)
+            await db.adjust_tag_weight(normalized, effective_step)
             await db.adjust_negative_weight(normalized, neg_penalty)
 
             count = await db.increment_tag_dislike(normalized)
@@ -506,7 +528,7 @@ async def process_feedback_in_db(
                 )
             else:
                 logger.debug(
-                    f"Tag '{normalized}' 权重 -{adjusted_penalty:.2f}, 负向 +{neg_penalty:.2f} "
+                    f"Tag '{normalized}' 权重 {effective_step:+.3f}, 负向 +{neg_penalty:.2f} "
                     f"(否认 {count}/{effective_threshold})"
                 )
 
@@ -958,8 +980,8 @@ class XPProfiler:
                 merged_deltas[resolved] += delta_val
 
             for tag, delta_sum in merged_deltas.items():
-                clamped_delta = max(-3.0, min(5.0, delta_sum))
-                new_weight = max(0.0, profile.get(tag, 0.0) + clamped_delta)
+                effective_delta = compress_feedback_delta(delta_sum)
+                new_weight = max(0.0, profile.get(tag, 0.0) + effective_delta)
                 if new_weight > 0:
                     profile[tag] = new_weight
                 elif tag in profile:
@@ -973,8 +995,9 @@ class XPProfiler:
                 for t1, t2 in itertools.combinations(sorted_tags, 2):
                     pair_counts[(t1, t2)] += 1
         
+        neg_profile = await db.get_negative_profile()
         min_pair_count = 3 if total_docs >= 20 else 2
-        max_cond_limit = 0.70 if total_docs >= 20 else 1.01
+        max_cond_limit = 0.55 if total_docs >= 20 else 1.01
         pairs_to_save = []
         for (t1, t2), count in pair_counts.most_common(2000):
             if count < min_pair_count or total_docs <= 0:
@@ -985,7 +1008,7 @@ class XPProfiler:
             df2 = tag_df.get(t2, 0)
             if df1 <= 0 or df2 <= 0:
                 continue
-            # 过滤强蕴含/同义缩写对（如 角色->IP 或 番剧简称<->全称，单搜更精准，组合反伤召回）
+            # 过滤强蕴含/近义共现对（如 角色->IP 或 裸足<->足裏，避免近义堆叠霸占组合搜索）
             if max(count / df1, count / df2) >= max_cond_limit:
                 continue
             p_t1 = df1 / total_docs
@@ -994,7 +1017,8 @@ class XPProfiler:
             
             pmi = math.log(p_joint / (p_t1 * p_t2 + 1e-10) + 1e-10)
             if pmi > 0:
-                pair_weight = pmi * math.log1p(count) * (profile.get(t1, 0.0) + profile.get(t2, 0.0))
+                neg_damp = 1.0 / (1.0 + max(0.0, neg_profile.get(t1, 0.0)) + max(0.0, neg_profile.get(t2, 0.0)))
+                pair_weight = pmi * math.log1p(count) * (profile.get(t1, 0.0) + profile.get(t2, 0.0)) * neg_damp
                 if pair_weight > 0:
                     pairs_to_save.append((t1, t2, pair_weight))
         

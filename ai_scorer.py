@@ -220,23 +220,32 @@ class AIScorer:
         ai_scores: dict[int, float]
     ) -> dict[int, float]:
         """
-        混合基础分数和 AI 分数
+        组内归一化后混合基础分数和 AI 分数，避免 base_score 与 ai_score 跨度/方差不一致导致实际权重失真。
         
-        公式: final = (1 - weight) * base + weight * ai
-        
-        Args:
-            base_scores: 基础分数 {id: score}
-            ai_scores: AI 分数 {id: score}
-            
-        Returns:
-            混合后的分数
+        公式: final = (1 - weight) * norm_base + weight * norm_ai
         """
-        result = {}
-        for illust_id, base_score in base_scores.items():
-            ai_score = ai_scores.get(illust_id)
-            if ai_score is not None:
-                final = (1 - self.score_weight) * base_score + self.score_weight * ai_score
+        if not base_scores:
+            return {}
+
+        base_vals = [float(v) for v in base_scores.values()]
+        min_b, max_b = min(base_vals), max(base_vals)
+        span_b = max_b - min_b
+
+        matched_ai = [float(ai_scores[iid]) for iid in base_scores if iid in ai_scores and ai_scores[iid] is not None]
+        if matched_ai:
+            min_a, max_a = min(matched_ai), max(matched_ai)
+            span_a = max_a - min_a
+        else:
+            min_a = max_a = span_a = 0.0
+
+        w = max(0.0, min(1.0, float(self.score_weight)))
+        result: dict[int, float] = {}
+        for illust_id, raw_base in base_scores.items():
+            norm_b = (float(raw_base) - min_b) / span_b if span_b > 1e-12 else 0.5
+            ai_val = ai_scores.get(illust_id)
+            if ai_val is not None:
+                norm_a = (float(ai_val) - min_a) / span_a if span_a > 1e-12 else 0.5
+                result[illust_id] = (1.0 - w) * norm_b + w * norm_a
             else:
-                final = base_score
-            result[illust_id] = final
+                result[illust_id] = norm_b
         return result
