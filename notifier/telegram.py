@@ -1283,7 +1283,11 @@ class TelegramNotifier(BaseNotifier):
                 from database import get_blocked_tags
                 blocked = await get_blocked_tags()
                 if blocked:
-                    await update.message.reply_text(f"🚫 当前屏蔽列表:\n`{', '.join(blocked)}`", parse_mode="Markdown")
+                    joined = ", ".join(html.escape(str(t)) for t in blocked)
+                    await update.message.reply_text(
+                        f"🚫 当前屏蔽列表:\n<code>{joined}</code>",
+                        parse_mode="HTML",
+                    )
                 else:
                     await update.message.reply_text("🚫 屏蔽列表为空\n用法: `/block <tag>` 添加屏蔽", parse_mode="Markdown")
                 return
@@ -1294,7 +1298,10 @@ class TelegramNotifier(BaseNotifier):
                 from database import block_tag, sync_blocked_tags_to_xp
                 await block_tag(tag)
                 await sync_blocked_tags_to_xp()
-                await update.message.reply_text(f"✅ 已屏蔽标签: `{tag}`", parse_mode="Markdown")
+                await update.message.reply_text(
+                    f"✅ 已屏蔽标签: <code>{html.escape(tag)}</code>",
+                    parse_mode="HTML",
+                )
             except Exception as e:
                 await update.message.reply_text(f"❌ 屏蔽失败: {e}")
         
@@ -1315,10 +1322,11 @@ class TelegramNotifier(BaseNotifier):
             try:
                 from database import unblock_tag
                 result = await unblock_tag(tag)
+                safe_tag = html.escape(tag)
                 if result:
-                    await update.message.reply_text(f"✅ 已取消屏蔽: `{tag}`", parse_mode="Markdown")
+                    await update.message.reply_text(f"✅ 已取消屏蔽: <code>{safe_tag}</code>", parse_mode="HTML")
                 else:
-                    await update.message.reply_text(f"⚠️ 该标签未在屏蔽列表中: `{tag}`", parse_mode="Markdown")
+                    await update.message.reply_text(f"⚠️ 该标签未在屏蔽列表中: <code>{safe_tag}</code>", parse_mode="HTML")
             except Exception as e:
                 await update.message.reply_text(f"❌ 取消屏蔽失败: {e}")
         
@@ -1568,27 +1576,6 @@ class TelegramNotifier(BaseNotifier):
                 break
             except Exception as e:
                 logger.error(f"健康检查异常: {e}")
-    
-    async def stop_polling(self):
-        """停止 Bot 轮询（用于健康检查重启）"""
-        try:
-            if self._app:
-                if self._app.updater and self._app.updater.running:
-                    await self._app.updater.stop()
-                    logger.info("Telegram updater 已停止")
-                
-                # 停止 application
-                if self._app.running:
-                    await self._app.stop()
-                    logger.info("Telegram application 已停止")
-                
-                # 关闭 application
-                await self._app.shutdown()
-                logger.info("Telegram application 已关闭")
-                
-                self._app = None
-        except Exception as e:
-            logger.error(f"停止 Telegram 轮询时出错: {e}")
     
     async def send(self, illusts: list[Illust]) -> list[int]:
         """发送推送"""
