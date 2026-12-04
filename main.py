@@ -341,12 +341,20 @@ async def setup_notifiers(config: dict, client: PixivClient, profiler: XPProfile
 
         suggested_block_tag = fb_result.get("suggested_block_tag")
         if suggested_block_tag:
+            sb_cnt = fb_result.get("suggested_block_count")
+            sb_thr = fb_result.get("suggested_block_threshold")
+            detail_suffix = (
+                f"（累计踩 {sb_cnt} 次 / 容忍阈值 {sb_thr}）"
+                if sb_cnt and sb_thr
+                else "已达阈值"
+            )
             plain_msg = (
-                f"🚫 标签 #{suggested_block_tag} 累计不喜欢已达阈值，是否屏蔽？\n"
+                f"🚫 标签 #{suggested_block_tag} 不喜欢{detail_suffix}，是否屏蔽？\n"
                 f"发送 /block {suggested_block_tag} 确认屏蔽。"
             )
             html_msg = (
-                f"🚫 标签 <code>{html.escape(str(suggested_block_tag))}</code> 累计不喜欢已达阈值，是否加入屏蔽列表？"
+                f"🚫 标签 <code>{html.escape(str(suggested_block_tag))}</code> "
+                f"不喜欢{html.escape(detail_suffix)}，是否加入屏蔽列表？"
             )
             await _safe_send_text(
                 notifiers,

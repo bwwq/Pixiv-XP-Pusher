@@ -320,6 +320,35 @@ def _build_ai_prompt(tags: list[str]) -> str:
 AITagProcessor._build_prompt = lambda self, tags: _build_ai_prompt(tags)
 
 
+def compute_tag_dislike_tolerance(
+    base_threshold: int = 3,
+    bookmark_count: int = 0,
+    push_count: int = 0,
+    like_count: int = 0,
+    weight_ratio: float = 0.0,
+) -> tuple[int, float]:
+    """
+    根据标签的历史出现频次（收藏 + 推送）与正向亲和度计算自适应容忍度：
+    - 罕见/低频小众标签（出现次数极少）：保持严格基线阈值（默认 3 次），负向归因系数 = 1.0；
+    - 高频大类/常用标签（如 genshin_impact、arknights）：按对数频次 + 点赞数动态抬高容忍阈值，
+      并按 `base_threshold / effective_threshold` 缩放写入 negative_profile 的权重，避免大类因少数不喜欢作品躺枪。
+
+    Returns:
+        (effective_threshold, negative_scale)
+    """
+    base = max(1, int(base_threshold))
+    exposure = max(0, int(bookmark_count)) + max(0, int(push_count))
+    likes = max(0, int(like_count))
+    wr = max(0.0, min(1.0, float(weight_ratio or 0.0)))
+
+    freq_bonus = int(round(2.5 * math.log2(1.0 + exposure / 10.0))) if exposure > 0 else 0
+    xp_bonus = int(round(wr * 6.0))
+    like_bonus = min(6, likes)
+    effective_threshold = base + max(freq_bonus, xp_bonus) + like_bonus
+    negative_scale = base / float(effective_threshold)
+    return effective_threshold, negative_scale
+
+
 async def process_feedback_in_db(
     illust_id: int,
     action: str | int,
@@ -337,7 +366,9 @@ async def process_feedback_in_db(
     1. 统一规范化动作（'1'/'like' -> 'like'，'2'/'dislike' -> 'dislike'，未知忽略）；
     2. 写入 feedback 表前做幂等检查，相同 (illust_id, action) 不重复加减权重/画师分/MAB；
     3. 写入 tag_feedback_deltas 持久化表，避免 build_profile 重建画像时清空历史反馈；
-    4. 支持改主意（like <-> dislike），画师分补差值 ±2.0 避免单向漂移。
+    4. 支持改主意（like <-> dislike），画师分补差值 ±2.0 避免单向漂移；
+    5. 点赞自动衰减 negative_profile 与 dislike_count（回血）；点踩按出现频次自适应容忍度差异化归因，
+       高频大类容忍度更高，优先对最具特异性的低频雷点标签触发推荐屏蔽。
 
     Returns:
         {
@@ -345,6 +376,8 @@ async def process_feedback_in_db(
             "action": str | None,
             "prev_action": str | None,
             "suggested_block_tag": str | None,
+            "suggested_block_count": int | None,
+            "suggested_block_threshold": int | None,
         }
     """
     normalized_action = normalize_feedback_action(action)
@@ -355,6 +388,8 @@ async def process_feedback_in_db(
             "action": None,
             "prev_action": None,
             "suggested_block_tag": None,
+            "suggested_block_count": None,
+            "suggested_block_threshold": None,
         }
 
     # 1. 写入前检查幂等性
@@ -366,6 +401,8 @@ async def process_feedback_in_db(
             "action": normalized_action,
             "prev_action": prev_action,
             "suggested_block_tag": None,
+            "suggested_block_count": None,
+            "suggested_block_threshold": None,
         }
 
     feedback_cfg = config or {}
@@ -412,34 +449,74 @@ async def process_feedback_in_db(
         seen_tags.add(resolved)
         resolved_tags.append(resolved)
 
-    suggested_block_tag = None
+    exposure_map: dict[str, dict[str, int]] = {}
+    if normalized_action == "dislike" and resolved_tags:
+        try:
+            exposure_map = await db.get_tag_exposure_counts(resolved_tags, ai_cache=ai_cache)
+        except Exception as e:
+            logger.warning(f"获取标签曝光频次失败，退回基线容忍度: {e}")
+
+    block_candidates: list[tuple[int, float, str, int, int]] = []
 
     for normalized in resolved_tags:
         if normalized_action == "like":
             await db.adjust_tag_feedback_delta(normalized, like_boost)
             await db.adjust_tag_weight(normalized, like_boost)
-            if prev_action == "dislike":
-                await db.adjust_negative_weight(normalized, -dislike_penalty)
-            logger.debug(f"Tag '{normalized}' 权重 +{like_boost}")
+            # 点赞回血：衰减已有负向画像权重并递减 dislike_count，避免高频大类长期单向累加误伤
+            decay_amt = dislike_penalty if prev_action == "dislike" else like_boost * 0.5
+            await db.decay_negative_weight(normalized, decay_amt)
+            await db.decrement_tag_dislike(normalized, step=1)
+            logger.debug(f"Tag '{normalized}' 权重 +{like_boost}（已回血负向记录）")
 
         elif normalized_action == "dislike":
             current_weight = profile.get(normalized, 0.0)
             weight_ratio = current_weight / max_weight if max_weight > 0 else 0.0
+            exp_info = exposure_map.get(normalized, {})
+            bm_cnt = exp_info.get("bookmarks", 0)
+            push_cnt = exp_info.get("pushes", 0)
+            like_cnt = exp_info.get("likes", 0)
+
+            effective_threshold, negative_scale = compute_tag_dislike_tolerance(
+                base_threshold=dislike_threshold,
+                bookmark_count=bm_cnt,
+                push_count=push_cnt,
+                like_count=like_cnt,
+                weight_ratio=weight_ratio,
+            )
+
             adjusted_penalty = dislike_penalty * (1.0 - weight_ratio * 0.5)
+            neg_penalty = adjusted_penalty * negative_scale
 
             await db.adjust_tag_feedback_delta(normalized, -adjusted_penalty)
             await db.adjust_tag_weight(normalized, -adjusted_penalty)
-            await db.adjust_negative_weight(normalized, adjusted_penalty)
+            await db.adjust_negative_weight(normalized, neg_penalty)
 
             count = await db.increment_tag_dislike(normalized)
-            if count == dislike_threshold:
-                logger.info(f"Tag '{normalized}' 累计否认 {count} 次，建议加入黑名单")
-                if suggested_block_tag is None:
-                    suggested_block_tag = normalized
-            elif count > dislike_threshold:
-                logger.debug(f"Tag '{normalized}' 累计否认 {count} 次 (已提示过)")
+            if count == effective_threshold:
+                logger.info(
+                    f"Tag '{normalized}' 累计否认 {count} 次，达到动态容忍阈值 {effective_threshold} "
+                    f"(收藏={bm_cnt}, 推送={push_cnt}, 赞={like_cnt})，列入建议屏蔽候选"
+                )
+                block_candidates.append(
+                    (bm_cnt + push_cnt, current_weight, normalized, count, effective_threshold)
+                )
+            elif count > effective_threshold:
+                logger.debug(
+                    f"Tag '{normalized}' 累计否认 {count} 次 (> 容忍阈值 {effective_threshold}，已提示过)"
+                )
             else:
-                logger.debug(f"Tag '{normalized}' 权重 -{adjusted_penalty:.2f} (分级惩罚)")
+                logger.debug(
+                    f"Tag '{normalized}' 权重 -{adjusted_penalty:.2f}, 负向 +{neg_penalty:.2f} "
+                    f"(否认 {count}/{effective_threshold})"
+                )
+
+    suggested_block_tag = None
+    suggested_block_count = None
+    suggested_block_threshold = None
+    if block_candidates:
+        # 优先推荐曝光更低、正向权重更低（最具特异性）的标签，避免误推大类
+        block_candidates.sort(key=lambda item: (item[0], item[1]))
+        _exp, _w, suggested_block_tag, suggested_block_count, suggested_block_threshold = block_candidates[0]
 
     # 画师权重关联 (改主意时补差值 ±2.0，避免单向漂移)
     if user_id:
@@ -473,6 +550,8 @@ async def process_feedback_in_db(
         "action": normalized_action,
         "prev_action": prev_action,
         "suggested_block_tag": suggested_block_tag,
+        "suggested_block_count": suggested_block_count,
+        "suggested_block_threshold": suggested_block_threshold,
     }
 
 
