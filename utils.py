@@ -341,17 +341,32 @@ def resolve_tag_with_cache(
         return None
 
     if ai_cache:
-        # 优先按归一化标签查表，其次按原始标签 / 去 users入り 后的前缀查表
-        if normalized in ai_cache:
-            mapped = ai_cache[normalized]
-            return normalize_tag(mapped) if mapped else None
-        if raw in ai_cache:
-            mapped = ai_cache[raw]
-            return normalize_tag(mapped) if mapped else None
-        raw_lower = raw.lower()
-        if raw_lower in ai_cache:
-            mapped = ai_cache[raw_lower]
-            return normalize_tag(mapped) if mapped else None
+        # 追踪最多 3 跳传递同义词映射（如 エンドフィールド -> endfield -> arknights_endfield），带环保护
+        current = normalized
+        raw_candidates = (normalized, raw, raw.lower())
+        visited: set[str] = set()
+        for hop in range(3):
+            found = False
+            mapped = None
+            lookup_keys = raw_candidates if hop == 0 else (current,)
+            for key in lookup_keys:
+                if key in ai_cache:
+                    mapped = ai_cache[key]
+                    found = True
+                    break
+            if not found:
+                break
+            if not mapped or mapped == "__NOISE__":
+                return None
+            next_norm = normalize_tag(mapped)
+            if not next_norm:
+                return None
+            if next_norm == current or next_norm in visited:
+                current = next_norm
+                break
+            visited.add(current)
+            current = next_norm
+        return current
 
     return normalized
 

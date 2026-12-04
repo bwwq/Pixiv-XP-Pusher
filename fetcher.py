@@ -277,10 +277,8 @@ class ContentFetcher:
         )
 
     async def _search_single(self, tag: str, limit: int) -> list[Illust]:
-        """单个Tag搜索任务"""
-        dynamic = await self._get_dynamic_threshold(tag, self.bookmark_threshold["search"])
-        # 如果是单Tag搜索，也给与一定折扣(0.5)，防止动态阈值过高
-        threshold = int(min(dynamic, self.bookmark_threshold["search"] * 0.5))
+        """单个Tag搜索任务（单标签范围远大于双标签组合，直接使用完整动态阈值过滤低质杂图）"""
+        threshold = await self._get_dynamic_threshold(tag, self.bookmark_threshold["search"])
         
         raw_tag = await db.get_best_search_tag(tag)
         final_q = self._build_query(tag, raw_tag)

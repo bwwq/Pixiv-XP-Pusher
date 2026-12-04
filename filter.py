@@ -49,13 +49,22 @@ def calculate_match_score(
     if not illust.tags:
         return (0.0, 0.0) if return_raw else 0.0
 
-    # 构建正向参考尺度 W_ref（Top 10 正权重均值）
+    # 构建正向参考尺度 W_ref（Top 10 正权重均值）与无歧义裸名索引（如 suzuran -> suzuran_(arknights)）
     pos_weights = sorted((float(w) for w in (xp_profile or {}).values() if float(w) > 0), reverse=True)
     if pos_weights:
         top_k = pos_weights[:10]
         w_ref = max(sum(top_k) / len(top_k), 1e-6)
     else:
         w_ref = 1.0
+
+    base_to_qualified: dict[str, list[str]] = {}
+    if xp_profile:
+        for k in xp_profile:
+            if "_(" in k and k.endswith(")"):
+                b = k.split("_(", 1)[0]
+                if len(b) >= 3:
+                    base_to_qualified.setdefault(b, []).append(k)
+    unique_base_map = {b: ks[0] for b, ks in base_to_qualified.items() if len(ks) == 1}
 
     pos_strength = 0.0
     neg_strength = 0.0
@@ -73,15 +82,16 @@ def calculate_match_score(
         if resolved is not None and xp_profile:
             matched_key = None
             weight = 0.0
-            if resolved in xp_profile:
-                matched_key = resolved
-                weight = float(xp_profile[resolved])
-            elif normalized in xp_profile:
-                matched_key = normalized
-                weight = float(xp_profile[normalized])
-            elif raw_lower in xp_profile:
-                matched_key = raw_lower
-                weight = float(xp_profile[raw_lower])
+            for cand in (resolved, normalized, raw_lower):
+                if cand in xp_profile:
+                    matched_key = cand
+                    weight = float(xp_profile[cand])
+                    break
+                if cand in unique_base_map:
+                    q_key = unique_base_map[cand]
+                    matched_key = q_key
+                    weight = float(xp_profile[q_key])
+                    break
 
             if matched_key and weight > 0 and matched_key not in seen_pos:
                 seen_pos.add(matched_key)
