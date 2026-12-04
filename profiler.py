@@ -899,12 +899,32 @@ class XPProfiler:
                     final_tag = norm_tag
                 else:
                     return None  # AI 过滤的无意义标签
+                # 追踪最多 2 跳传递映射（如 エンドフィールド -> endfield -> arknights_endfield）
+                visited_hops = {norm_tag}
+                for _ in range(2):
+                    if not final_tag:
+                        return None
+                    nxt = None
+                    if final_tag in synonym_map:
+                        nxt = normalize_tag(synonym_map[final_tag])
+                    elif ai_cache and final_tag in ai_cache:
+                        mapped_c = ai_cache[final_tag]
+                        if not mapped_c or mapped_c == "__NOISE__":
+                            return None
+                        nxt = normalize_tag(mapped_c)
+                    if not nxt or nxt == final_tag or nxt in visited_hops:
+                        break
+                    visited_hops.add(final_tag)
+                    final_tag = nxt
             else:
                 final_tag = norm_tag
             if not final_tag or final_tag in self.stop_words:
                 return None
             return final_tag
 
+        # 先收集初步解析后的全量标签集合，识别无歧义的「裸名 <-> 裸名_(作品)」分裂对
+        prelim_doc_tags: list[tuple[Illust, list[str]]] = []
+        all_prelim_tags: set[str] = set()
         for illust, _ in analyzed_records:
             mapped_set: list[str] = []
             seen_in_doc: set[str] = set()
@@ -914,6 +934,33 @@ class XPProfiler:
                     continue
                 seen_in_doc.add(final_tag)
                 mapped_set.append(final_tag)
+                all_prelim_tags.add(final_tag)
+            if mapped_set:
+                prelim_doc_tags.append((illust, mapped_set))
+
+        franchise_by_base: dict[str, set[str]] = defaultdict(set)
+        for t in all_prelim_tags:
+            if "_(" in t and t.endswith(")"):
+                base = t.split("_(", 1)[0]
+                if len(base) >= 3:
+                    franchise_by_base[base].add(t)
+
+        # 仅当某裸名在用户收藏中唯一对应 1 个带作品括号的标签时自动归并（避免同名跨作品角色误并）
+        canonical_merge: dict[str, str] = {}
+        for base, qualified_set in franchise_by_base.items():
+            if len(qualified_set) == 1 and base in all_prelim_tags:
+                canonical_merge[base] = next(iter(qualified_set))
+        if canonical_merge:
+            logger.info(f"🔀 自动归并 {len(canonical_merge)} 组无歧义裸名/带作品名分裂标签")
+
+        for illust, prelim_tags in prelim_doc_tags:
+            merged_set: list[str] = []
+            seen_merged: set[str] = set()
+            for ft in prelim_tags:
+                canon = canonical_merge.get(ft, ft)
+                if canon not in seen_merged:
+                    seen_merged.add(canon)
+                    merged_set.append(canon)
 
             # 统计真实收藏文档级原始标签映射频次（用于搜索词扩展，剔除单次拼写错误噪音）
             seen_raw_pairs: set[tuple[str, str]] = set()
@@ -928,16 +975,18 @@ class XPProfiler:
                     continue
                 norm_t = normalize_tag(display_raw)
                 final_tag = _resolve_norm_tag(norm_t)
+                if final_tag:
+                    final_tag = canonical_merge.get(final_tag, final_tag)
                 if final_tag and display_raw.lower() != final_tag.lower():
                     pair = (final_tag, display_raw)
                     if pair not in seen_raw_pairs:
                         seen_raw_pairs.add(pair)
                         mapping_doc_counts[pair] += 1
 
-            if mapped_set:
-                mapped_illust_tags.append((illust, mapped_set))
+            if merged_set:
+                mapped_illust_tags.append((illust, merged_set))
                 doc_decay = illust_decays[illust.id]
-                for ft in mapped_set:
+                for ft in merged_set:
                     tag_weighted_tf[ft] += doc_decay
                     tag_df[ft] += 1
 
@@ -977,6 +1026,7 @@ class XPProfiler:
                 resolved = resolve_tag_with_cache(raw_tag, ai_cache)
                 if not resolved or resolved in self.stop_words:
                     continue
+                resolved = canonical_merge.get(resolved, resolved)
                 merged_deltas[resolved] += delta_val
 
             for tag, delta_sum in merged_deltas.items():

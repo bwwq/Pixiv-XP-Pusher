@@ -561,10 +561,12 @@ class TelegramNotifier(BaseNotifier):
                 current = config.get("filter", {}).get("exclude_ai", False)
                 new_val = not current
                 self._save_config_value("filter", "exclude_ai", new_val)
+                if self.on_action:
+                    await self.on_action("reload_config", None)
                 # 刷新并重新读取
                 config = self._read_config()
                 await query.edit_message_text(
-                    f"✅ AI 过滤已 {'开启' if new_val else '关闭'}",
+                    f"✅ AI 过滤已 {'开启' if new_val else '关闭'}（已热生效）",
                     reply_markup=self._build_settings_menu(config)
                 )
             elif sub_action == "r18":
@@ -577,9 +579,11 @@ class TelegramNotifier(BaseNotifier):
                     next_mode = "mixed"
                 
                 self._save_config_value("filter", "r18_mode", next_mode)
+                if self.on_action:
+                    await self.on_action("reload_config", None)
                 config = self._read_config()
                 await query.edit_message_text(
-                    f"✅ R18 模式已切换为: `{next_mode}` ({_R18_MODE_LABELS.get(next_mode, next_mode)})",
+                    f"✅ R18 模式已切换为: `{next_mode}` ({_R18_MODE_LABELS.get(next_mode, next_mode)}，已热生效)",
                     reply_markup=self._build_settings_menu(config),
                     parse_mode="Markdown"
                 )
@@ -1084,10 +1088,12 @@ class TelegramNotifier(BaseNotifier):
                                 await message.reply_text("❌ 必须输入数字")
                                 return
                             limit = int(text)
-                            # 更新配置
+                            # 更新配置并热重载
                             self._save_config_value("filter", "daily_limit", limit)
+                            if self.on_action:
+                                await self.on_action("reload_config", None)
                             await message.reply_text(
-                                f"✅ 每日推送上限已设置为: <code>{limit}</code>",
+                                f"✅ 每日推送上限已设置为: <code>{limit}</code>（已热生效）",
                                 parse_mode="HTML",
                             )
                             
@@ -1577,8 +1583,8 @@ class TelegramNotifier(BaseNotifier):
             except Exception as e:
                 logger.error(f"健康检查异常: {e}")
     
-    async def send(self, illusts: list[Illust]) -> list[int]:
-        """发送推送"""
+    async def send(self, illusts: list[Illust], on_item_sent: Optional[Callable] = None) -> list[int]:
+        """发送推送（支持每发送成功一张立即触发 on_item_sent 回调实时落盘）"""
         if not illusts:
             return []
         
@@ -1594,6 +1600,13 @@ class TelegramNotifier(BaseNotifier):
                 is_sent = await self._send_single(illust)
                 if is_sent:
                     success_ids.append(illust.id)
+                    if on_item_sent:
+                        msg_id = None
+                        for mid, iid in reversed(list(self._message_illust_map.items())):
+                            if iid == illust.id:
+                                msg_id = mid
+                                break
+                        await on_item_sent(illust, msg_id)
                 await asyncio.sleep(1)  # 避免触发限流
             except Exception as e:
                 logger.error(f"发送作品 {illust.id} 失败: {e}")

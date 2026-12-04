@@ -108,6 +108,25 @@ def _get_scheduler_config(config: dict) -> dict:
     return maybe_sched if isinstance(maybe_sched, dict) else {}
 
 
+def _reload_runtime_config(config: dict) -> bool:
+    """从磁盘 config.yaml 热重载可变运行参数，保留内存中的 scheduler 实例"""
+    try:
+        if not CONFIG_PATH.exists():
+            return False
+        fresh = load_config()
+        if not isinstance(fresh, dict):
+            return False
+        for key in ("filter", "fetcher", "feedback", "profiler", "strategies", "ai"):
+            if key in fresh:
+                config[key] = fresh[key]
+        if isinstance(fresh.get("scheduler"), dict):
+            config["scheduler_config"] = dict(fresh["scheduler"])
+        return True
+    except Exception as e:
+        logger.warning(f"热重载 config.yaml 失败（继续使用当前内存配置）: {e}")
+        return False
+
+
 def _is_reverse_onebot_offline(notifier) -> bool:
     """判断反向模式 OneBotNotifier 当前是否未连接客户端"""
     return (
@@ -190,6 +209,7 @@ async def setup_notifiers(config: dict, client: PixivClient, profiler: XPProfile
             import database as db_mod
 
             # 严禁将 profiler.stop_words（含 original/1girl/R-18 等）当黑名单传入，改用配置黑名单 + DB 实时屏蔽
+            _reload_runtime_config(config)
             filter_cfg = config.get("filter", {})
             db_blocked_tags = await db_mod.get_blocked_tags()
             db_blocked_artists = {aid for aid, _ in await db_mod.get_blocked_artists()}
@@ -225,6 +245,7 @@ async def setup_notifiers(config: dict, client: PixivClient, profiler: XPProfile
                 a_score = artist_scores.get(ill.user_id, 0.0)
                 score = raw_match + 0.1 * math.tanh(a_score / 3.0)
                 ill.match_score = display_match
+                ill.source = "chain_related"
                 filtered.append((ill, score))
             
             filtered.sort(key=lambda x: x[1], reverse=True)
@@ -478,6 +499,10 @@ async def setup_notifiers(config: dict, client: PixivClient, profiler: XPProfile
                     logger.info(f"✅ 调度任务已更新，共 {len(cron_list)} 个时间点")
             except Exception as e:
                 logger.error(f"更新调度失败: {e}")
+
+        elif action == "reload_config":
+            if _reload_runtime_config(config):
+                logger.info("♻️ 已热重载 config.yaml 运行时配置")
     
     if "telegram" in notifier_types:
         tg_cfg = notifier_cfg.get("telegram", {})
@@ -619,6 +644,7 @@ async def main_task(config: dict, client: PixivClient, profiler: XPProfiler, not
     
     async with _task_lock:
         logger.info("=== 开始推送任务 ===")
+        _reload_runtime_config(config)
         # 每次任务前清空上次 AI 清洗错误队列，避免历史失败反复告警
         if hasattr(profiler, "ai_processor") and hasattr(profiler.ai_processor, "occurred_errors"):
             profiler.ai_processor.occurred_errors.clear()
@@ -757,12 +783,34 @@ async def main_task(config: dict, client: PixivClient, profiler: XPProfiler, not
                         await cache_illust(illust.id, illust.tags, illust.user_id, illust.user_name, source=illust.source)
                     
                     all_sent_ids = set()
+                    recorded_ids: set[int] = set()
+                    filtered_map = {ill.id: ill for ill in filtered}
+
+                    async def _record_sent_item(pid: int, msg_id: int | None = None):
+                        """每成功推送一张图立即落盘 push_history / MAB 曝光 / chain_msg_id，防止中途重启重复推送或连锁回复丢失"""
+                        if pid not in recorded_ids and pid in filtered_map:
+                            recorded_ids.add(pid)
+                            illust = filtered_map[pid]
+                            source = getattr(illust, 'source', 'unknown')
+                            await mark_pushed(pid, source)
+                            if source in ['xp_search', 'subscription', 'ranking', 'related', 'engagement_artists']:
+                                await db_module.update_strategy_stats(source, is_success=False)
+                        if msg_id is not None:
+                            await db_module.set_chain_meta(pid, chain_depth=0, chain_msg_id=msg_id)
+
+                    async def _on_item_sent(illust, msg_id: int | None = None):
+                        try:
+                            await _record_sent_item(illust.id, msg_id=msg_id)
+                        except Exception as e:
+                            logger.warning(f"即时记录推送状态失败 ({illust.id}): {e}")
 
                     async def _dispatch_notifier(notifier):
                         if getattr(notifier, "mode", None) == "reverse" and hasattr(notifier, "is_connected") and not notifier.is_connected:
                             logger.info(f"⏭️ {type(notifier).__name__} 反向客户端未连接，跳过本次推送")
                             return []
                         try:
+                            if _supports_kwarg(notifier.send, "on_item_sent"):
+                                return await notifier.send(filtered, on_item_sent=_on_item_sent)
                             return await notifier.send(filtered)
                         except Exception as e:
                             logger.error(f"推送器 {type(notifier).__name__} 发送失败: {e}")
@@ -774,16 +822,10 @@ async def main_task(config: dict, client: PixivClient, profiler: XPProfiler, not
                             all_sent_ids.update(sent_ids)
                     
                     if all_sent_ids:
-                        filtered_map = {ill.id: ill for ill in filtered}
+                        # 兜底补齐未通过 on_item_sent 回调上报的渠道（如 OneBot / Telegraph 批量模式）
                         for pid in all_sent_ids:
-                            if pid in filtered_map:
-                                illust = filtered_map[pid]
-                                source = getattr(illust, 'source', 'unknown')
-                                await mark_pushed(pid, source)
-                                
-                                # 更新 MAB 策略曝光统计 (仅 total_count += 1)
-                                if source in ['xp_search', 'subscription', 'ranking', 'related', 'engagement_artists']:
-                                    await db_module.update_strategy_stats(source, is_success=False)
+                            if pid not in recorded_ids:
+                                await _record_sent_item(pid)
                         
                         for notifier in notifiers:
                             if hasattr(notifier, '_message_illust_map'):
