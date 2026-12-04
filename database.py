@@ -9,7 +9,7 @@ from pathlib import Path
 from datetime import datetime, timedelta
 from typing import Optional
 
-from utils import normalize_tag
+from utils import normalize_tag, resolve_tag_with_cache
 
 logger = logging.getLogger(__name__)
 
@@ -655,6 +655,81 @@ async def reset_tag_dislike_count(tag: str) -> bool:
         )
         await db.commit()
         return cursor.rowcount > 0
+
+
+async def decrement_tag_dislike(tag: str, step: int = 1) -> int:
+    """点赞回血：递减已存在标签的累计否认计数（下限 0，不新增无意义行）"""
+    if step <= 0:
+        return 0
+    raw = str(tag or "").lower().strip()
+    norm = normalize_tag(tag) if tag else ""
+    targets = list({t for t in (raw, norm) if t})
+    if not targets:
+        return 0
+    placeholders = ",".join("?" * len(targets))
+    async with connect_db() as db:
+        cursor = await db.execute(
+            f"UPDATE tag_blacklist SET dislike_count = MAX(0, dislike_count - ?) "
+            f"WHERE tag IN ({placeholders}) AND dislike_count > 0",
+            [int(step)] + targets,
+        )
+        await db.commit()
+        return cursor.rowcount
+
+
+async def get_tag_exposure_counts(
+    target_tags: set[str] | list[str],
+    ai_cache: Optional[dict[str, str]] = None,
+) -> dict[str, dict[str, int]]:
+    """
+    统计目标规范化标签在历史收藏、历史推送与显式点赞中的出现作品数（用于计算动态容忍度）。
+
+    Returns:
+        {canonical_tag: {"bookmarks": int, "pushes": int, "likes": int}}
+    """
+    targets = {str(t).lower().strip() for t in (target_tags or ()) if str(t).strip()}
+    if not targets:
+        return {}
+
+    counts = {t: {"bookmarks": 0, "pushes": 0, "likes": 0} for t in targets}
+    cache = ai_cache or {}
+
+    def _accumulate(rows, bucket: str):
+        for (tags_json,) in rows:
+            if not tags_json:
+                continue
+            try:
+                raw_tags = json.loads(tags_json)
+            except Exception:
+                continue
+            if not isinstance(raw_tags, list):
+                continue
+            seen_in_illust = set()
+            for raw_t in raw_tags:
+                resolved = resolve_tag_with_cache(raw_t, cache)
+                if resolved and resolved in targets and resolved not in seen_in_illust:
+                    seen_in_illust.add(resolved)
+                    counts[resolved][bucket] += 1
+
+    async with connect_db() as db:
+        cursor = await db.execute("SELECT tags FROM xp_bookmarks WHERE tags IS NOT NULL")
+        _accumulate(await cursor.fetchall(), "bookmarks")
+
+        cursor = await db.execute("""
+            SELECT ic.tags FROM push_history ph
+            JOIN illust_cache ic ON ph.illust_id = ic.illust_id
+            WHERE ic.tags IS NOT NULL
+        """)
+        _accumulate(await cursor.fetchall(), "pushes")
+
+        cursor = await db.execute("""
+            SELECT ic.tags FROM feedback f
+            JOIN illust_cache ic ON f.illust_id = ic.illust_id
+            WHERE f.action = 'like' AND ic.tags IS NOT NULL
+        """)
+        _accumulate(await cursor.fetchall(), "likes")
+
+    return counts
 
 
 async def get_blacklisted_tags() -> set[str]:
@@ -1632,6 +1707,25 @@ async def adjust_negative_weight(tag: str, delta: float):
                 updated_at = excluded.updated_at
         """, (tag, delta, datetime.now(), delta))
         await db.commit()
+
+
+async def decay_negative_weight(tag: str, amount: float) -> bool:
+    """点赞回血：衰减已存在标签的负向权重（不新增 0 权重行，归零后自动清理）"""
+    if amount <= 0:
+        return False
+    async with connect_db() as db:
+        cursor = await db.execute(
+            "UPDATE negative_profile SET weight = MAX(0.0, weight - ?), updated_at = ? WHERE tag = ?",
+            (float(amount), datetime.now(), tag),
+        )
+        updated = cursor.rowcount > 0
+        if updated:
+            await db.execute(
+                "DELETE FROM negative_profile WHERE tag = ? AND weight <= 1e-6",
+                (tag,),
+            )
+            await db.commit()
+        return updated
 
 
 async def get_top_negative_tags(limit: int = 20) -> list[tuple[str, float]]:

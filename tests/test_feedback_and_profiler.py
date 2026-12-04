@@ -245,6 +245,66 @@ class FeedbackAndProfilerTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(("barefoot", "loli"), pair_keys)
         self.assertNotIn(("konosuba", "megumin"), pair_keys)
 
+    async def test_frequency_aware_dislike_tolerance_and_like_recovery(self):
+        from profiler import compute_tag_dislike_tolerance, process_feedback_in_db
+
+        # 1. 公式单调性：小众标签容忍度严 (3, 1.0)，高频大类容忍度高且负向归因大幅衰减
+        niche_thr, niche_scale = compute_tag_dislike_tolerance(
+            base_threshold=3, bookmark_count=0, push_count=1, like_count=0, weight_ratio=0.0
+        )
+        broad_thr, broad_scale = compute_tag_dislike_tolerance(
+            base_threshold=3, bookmark_count=489, push_count=29, like_count=1, weight_ratio=0.33
+        )
+        self.assertEqual(niche_thr, 3)
+        self.assertAlmostEqual(niche_scale, 1.0, places=5)
+        self.assertGreaterEqual(broad_thr, 15)
+        self.assertLess(broad_scale, 0.25)
+
+        # 2. 写入 50 条 genshin_impact 历史收藏，验证连踩 3 次 ["genshin_impact", "niche_fetish"] 时：
+        #    - 仅推荐屏蔽具体雷点 niche_fetish，绝不误推高频大类 genshin_impact；
+        #    - genshin_impact 写入 negative_profile 的权重远小于 niche_fetish。
+        bms = [_make_illust(5000 + i, ["原神", f"char_{i}"], user_id=100 + i) for i in range(50)]
+        await db.save_xp_bookmarks(1, bms)
+        await db.update_ai_cache({"原神": "genshin_impact"})
+        await db.update_xp_profile({"genshin_impact": 6.0, "arknights": 12.0})
+
+        last_res = None
+        for idx in range(3):
+            last_res = await process_feedback_in_db(
+                illust_id=9000 + idx,
+                action="dislike",
+                tags=["原神", "niche_fetish"],
+                user_id=700 + idx,
+                config={"dislike_penalty": 0.3, "dislike_threshold": 3},
+            )
+
+        self.assertEqual(last_res["suggested_block_tag"], "niche_fetish")
+        self.assertEqual(last_res["suggested_block_count"], 3)
+        self.assertEqual(last_res["suggested_block_threshold"], 3)
+
+        neg = await db.get_negative_profile()
+        self.assertIn("niche_fetish", neg)
+        self.assertIn("genshin_impact", neg)
+        self.assertLess(neg["genshin_impact"], neg["niche_fetish"] * 0.4)
+
+        # 3. 点赞任意一张 genshin_impact 作品后，负向画像自动回血且 dislike_count 递减
+        neg_before = neg["genshin_impact"]
+        await process_feedback_in_db(
+            illust_id=9100,
+            action="like",
+            tags=["原神"],
+            user_id=800,
+            config={"like_boost": 0.5, "dislike_penalty": 0.3},
+        )
+        neg_after = (await db.get_negative_profile()).get("genshin_impact", 0.0)
+        self.assertLess(neg_after, neg_before)
+        async with db.connect_db() as conn:
+            cur = await conn.execute(
+                "SELECT dislike_count FROM tag_blacklist WHERE tag = ?", ("genshin_impact",)
+            )
+            row = await cur.fetchone()
+            self.assertEqual(row[0], 2)
+
 
 if __name__ == "__main__":
     unittest.main()
